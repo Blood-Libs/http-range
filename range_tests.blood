@@ -1,0 +1,548 @@
+/// Unit and regression test suite for `range.blood`:
+/// - Complete port of every test from Rust `http-range-header 1.1.0`
+/// - RFC 9110 §14 / RFC 7233 edge cases
+/// - Differential checks between owned `ParsedRanges`, zero-alloc `validate_ranges_into`,
+///   `parse_range_header_into`, and streaming `RangeIter`
+/// - CVE-2011-3192 anti-Range-Bomb coalescing and amplification guards
+namespace http_range
+
+const TEST_FILE_LENGTH: u64 = 10_000u64
+
+priv fn assert_valid_eq(input: [u8], file_size: u64, expected: [ValidRange]) {
+    let parsed: ParsedRanges = parse_range_header(input) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let validated: Vec<ValidRange> = parsed.validate(file_size) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert validated.len() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        assert validated[i] == expected[i]
+        i += 1u64
+    }
+
+    // Differential check against single-pass zero-alloc validate_ranges_into
+    let buf: [ValidRange; 128] = [ValidRange.new(0u64, 0u64); 128]
+    let n: u64 = validate_ranges_into(input, file_size, mut buf) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert n == expected.len()
+    let j: u64 = 0u64
+    while j < expected.len() {
+        assert buf[j] == expected[j]
+        j += 1u64
+    }
+}
+
+priv fn assert_parse_err(input: [u8], expected: RangeError) {
+    let r1: Result<ParsedRanges, RangeError> = try parse_range_header(input)
+    assert r1 == .Err(expected)
+    let syn: [SyntacticRange; 128] = [SyntacticRange.indexed(0u64, 0u64); 128]
+    let r2: Result<u64, RangeError> = try parse_range_header_into(input, mut syn)
+    assert r2 == .Err(expected)
+    let vr: [ValidRange; 128] = [ValidRange.new(0u64, 0u64); 128]
+    let r3: Result<u64, RangeError> = try validate_ranges_into(input, TEST_FILE_LENGTH, mut vr)
+    assert r3 == .Err(expected)
+}
+
+priv fn assert_validate_err(input: [u8], file_size: u64, expected: RangeError) {
+    let parsed: ParsedRanges = parse_range_header(input) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let r1: Result<Vec<ValidRange>, RangeError> = try parsed.validate(file_size)
+    assert r1 == .Err(expected)
+    let vr: [ValidRange; 128] = [ValidRange.new(0u64, 0u64); 128]
+    let r2: Result<u64, RangeError> = try validate_ranges_into(input, file_size, mut vr)
+    assert r2 == .Err(expected)
+}
+
+// ---------------------------------------------------------------------------
+// RFC 7233 / RFC 9110 Standard Tests (http-range-header 1.1.0 parity)
+// ---------------------------------------------------------------------------
+
+test "rfc_7233_standard_first_500_bytes" {
+    let p: ParsedRanges = parse_range_header("bytes=0-499")?
+    assert p.len() == 1u64
+    assert p.ranges()[0u64] == SyntacticRange.indexed(0u64, 499u64)
+    assert_valid_eq("bytes=0-499", TEST_FILE_LENGTH, [ValidRange.new(0u64, 499u64)])
+}
+
+test "rfc_7233_standard_second_500_bytes" {
+    let p: ParsedRanges = parse_range_header("bytes=500-999")?
+    assert p.ranges()[0u64] == SyntacticRange.indexed(500u64, 999u64)
+    assert_valid_eq("bytes=500-999", TEST_FILE_LENGTH, [ValidRange.new(500u64, 999u64)])
+    assert_valid_eq("bytes=0-1023", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1023u64)])
+}
+
+test "rfc_7233_suffix_range" {
+    let ps: ParsedRanges = parse_range_header("bytes=-500")?
+    assert ps.ranges()[0u64] == SyntacticRange.from_last(500u64)
+    assert_valid_eq("bytes=-500", TEST_FILE_LENGTH, [ValidRange.new(9500u64, 9999u64)])
+    assert_valid_eq("bytes=-10000", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64)])
+}
+
+test "rfc_7233_open_ended_range" {
+    let po: ParsedRanges = parse_range_header("bytes=9500-")?
+    assert po.ranges()[0u64] == SyntacticRange.from_start(9500u64)
+    assert_valid_eq("bytes=9500-", TEST_FILE_LENGTH, [ValidRange.new(9500u64, 9999u64)])
+    assert_valid_eq("bytes=0-", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64)])
+}
+
+test "rfc_7233_first_and_last_bytes" {
+    let p: ParsedRanges = parse_range_header("bytes=0-0, -1")?
+    assert p.len() == 2u64
+    assert p.ranges()[0u64] == SyntacticRange.indexed(0u64, 0u64)
+    assert p.ranges()[1u64] == SyntacticRange.from_last(1u64)
+    assert_valid_eq(
+        "bytes=0-0, -1",
+        TEST_FILE_LENGTH,
+        [ValidRange.new(0u64, 0u64), ValidRange.new(9999u64, 9999u64)],
+    )
+}
+
+test "multi_range_closed_open_and_suffix" {
+    assert_valid_eq(
+        "bytes=0-1023, 2015-3000, 4000-4500, 8000-9999",
+        TEST_FILE_LENGTH,
+        [
+            ValidRange.new(0u64, 1023u64),
+            ValidRange.new(2015u64, 3000u64),
+            ValidRange.new(4000u64, 4500u64),
+            ValidRange.new(8000u64, 9999u64),
+        ],
+    )
+    assert_valid_eq(
+        "bytes=0-1023, 1024-",
+        TEST_FILE_LENGTH,
+        [ValidRange.new(0u64, 1023u64), ValidRange.new(1024u64, 9999u64)],
+    )
+    assert_valid_eq(
+        "bytes=0-1023, -1000",
+        TEST_FILE_LENGTH,
+        [ValidRange.new(0u64, 1023u64), ValidRange.new(9000u64, 9999u64)],
+    )
+}
+
+test "unit_prefix_case_insensitivity_and_rejection" {
+    assert_valid_eq("bytes=0-0", TEST_FILE_LENGTH, [ValidRange.new(0u64, 0u64)])
+    assert_valid_eq("Bytes=0-0", TEST_FILE_LENGTH, [ValidRange.new(0u64, 0u64)])
+    assert_valid_eq("ByTeS=0-0", TEST_FILE_LENGTH, [ValidRange.new(0u64, 0u64)])
+    assert_valid_eq("BYTES=0-0", TEST_FILE_LENGTH, [ValidRange.new(0u64, 0u64)])
+
+    assert_parse_err("", .Invalid(.DoesNotStartWithToken))
+    assert_parse_err(" bytes=0-15", .Invalid(.DoesNotStartWithToken))
+    assert_parse_err("abcde=0-10", .Invalid(.DoesNotStartWithToken))
+    assert_parse_err("bytes0-10", .Invalid(.DoesNotStartWithToken))
+    assert_parse_err("bytesé=0-1", .Invalid(.DoesNotStartWithToken))
+}
+
+test "empty_header_and_comma_only_no_nonempty" {
+    assert_parse_err("bytes=", .Invalid(.NoNonempty))
+    assert_parse_err("bytes=,,", .Invalid(.NoNonempty))
+    assert_parse_err("bytes=,  ,", .Invalid(.NoNonempty))
+    assert_parse_err("bytes=, ", .Invalid(.NoNonempty))
+}
+
+test "malformed_numbers_signs_and_garbage" {
+    assert_parse_err("bytes=-", .Invalid(.Unparseable))
+    assert_parse_err("bytes=+0-15", .Invalid(.Unparseable))
+    assert_parse_err("bytes=1-10a", .Invalid(.Unparseable))
+    assert_parse_err("bytes=-1-10", .Invalid(.Unparseable))
+    assert_parse_err("bytes=a1-10", .Invalid(.Unparseable))
+    assert_parse_err("bytes=0-15, 25, 9, ", .Invalid(.Unparseable))
+}
+
+test "reversed_ranges_single_and_multi" {
+    assert_parse_err("bytes=15-0", .Invalid(.Reversed))
+    assert_parse_err("bytes=0-15, 30-20", .Invalid(.Reversed))
+    assert_parse_err("bytes=20-10,0-0", .Invalid(.Reversed))
+    assert_parse_err("bytes=15-0,-1", .Invalid(.Reversed))
+}
+
+test "clamping_overrun_and_suffix_exceeding_file" {
+    assert_valid_eq("bytes=0-10000", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64)])
+    assert_valid_eq("bytes=-10001", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64)])
+    assert_valid_eq("bytes=9999-", TEST_FILE_LENGTH, [ValidRange.new(9999u64, 9999u64)])
+    assert_validate_err("bytes=10000-", TEST_FILE_LENGTH, .Unsatisfiable)
+}
+
+test "zero_length_suffix_and_partial_satisfiability" {
+    assert_validate_err("bytes=-0", TEST_FILE_LENGTH, .Unsatisfiable)
+    assert_valid_eq("bytes=15-20,-0", TEST_FILE_LENGTH, [ValidRange.new(15u64, 20u64)])
+
+    assert_valid_eq("bytes=10-20,0-0", 10u64, [ValidRange.new(0u64, 0u64)])
+    assert_valid_eq(
+        "bytes=10-20,0-0",
+        20u64,
+        [ValidRange.new(10u64, 19u64), ValidRange.new(0u64, 0u64)],
+    )
+    assert_valid_eq(
+        "bytes=10-20,0-0",
+        21u64,
+        [ValidRange.new(10u64, 20u64), ValidRange.new(0u64, 0u64)],
+    )
+    assert_valid_eq("bytes=0-0,10-20", 10u64, [ValidRange.new(0u64, 0u64)])
+    assert_valid_eq(
+        "bytes=0-0,10-20",
+        20u64,
+        [ValidRange.new(0u64, 0u64), ValidRange.new(10u64, 19u64)],
+    )
+    assert_valid_eq(
+        "bytes=0-0,10-20",
+        21u64,
+        [ValidRange.new(0u64, 0u64), ValidRange.new(10u64, 20u64)],
+    )
+}
+
+test "empty_file_satisfiable_suffix_returns_empty" {
+    assert_valid_eq("bytes=-1", 0u64, [])
+    assert_valid_eq("bytes=-0,-1", 0u64, [])
+    assert_valid_eq("bytes=0-0,-1", 0u64, [])
+    assert_valid_eq("bytes=1-,-1", 0u64, [])
+}
+
+test "empty_file_unsatisfiable_ranges" {
+    assert_validate_err("bytes=-0", 0u64, .Unsatisfiable)
+    assert_validate_err("bytes=0-", 0u64, .Unsatisfiable)
+    assert_validate_err("bytes=0-0", 0u64, .Unsatisfiable)
+    assert_validate_err("bytes=0-100", 0u64, .Unsatisfiable)
+    assert_validate_err("bytes=15-", 0u64, .Unsatisfiable)
+}
+
+test "whitespace_ows_and_rfc9110_errata_7306" {
+    assert_valid_eq("bytes= 0-15", TEST_FILE_LENGTH, [ValidRange.new(0u64, 15u64)])
+    assert_valid_eq(
+        "bytes= 0-999, 4500-5499, -1000",
+        TEST_FILE_LENGTH,
+        [ValidRange.new(0u64, 999u64), ValidRange.new(4500u64, 5499u64), ValidRange.new(9000u64, 9999u64)],
+    )
+    assert_valid_eq("bytes=0-1 ,", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1u64)])
+    assert_valid_eq("bytes=0-1, ", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1u64)])
+    assert_valid_eq("bytes= , 0-1,3-4", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1u64), ValidRange.new(3u64, 4u64)])
+    assert_valid_eq("bytes=0-1, 3-4", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1u64), ValidRange.new(3u64, 4u64)])
+    assert_valid_eq("bytes=0-1 , 3-4", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1u64), ValidRange.new(3u64, 4u64)])
+    assert_valid_eq("bytes=0-1,\t\t3-4", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1u64), ValidRange.new(3u64, 4u64)])
+    assert_valid_eq("bytes=0-1 \t,3-4", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1u64), ValidRange.new(3u64, 4u64)])
+}
+
+test "illegal_whitespace_ascii_and_unicode" {
+    assert_parse_err("bytes=1-2 ", .Invalid(.IllegalWhitespace))
+    assert_parse_err("bytes=0-1 ", .Invalid(.IllegalWhitespace))
+    assert_parse_err("bytes= ", .Invalid(.IllegalWhitespace))
+    assert_parse_err("bytes=0-1,\n3-4", .Invalid(.IllegalWhitespace))
+    assert_parse_err("bytes=0-1,\n 3-4", .Invalid(.IllegalWhitespace))
+    assert_parse_err("bytes=0-1\n, 3-4", .Invalid(.IllegalWhitespace))
+    assert_parse_err("bytes=0-1,3-4\n", .Invalid(.IllegalWhitespace))
+    assert_parse_err("bytes=0-1,3-4\r", .Invalid(.IllegalWhitespace))
+
+    // UTF-8 NBSP (U+00A0 = C2 A0) and IDEOGRAPHIC SPACE (U+3000 = E3 80 80)
+    let nbsp_hdr: [u8; 11] = [0x62u8, 0x79u8, 0x74u8, 0x65u8, 0x73u8, 0x3Du8, 0xC2u8, 0xA0u8, 0x30u8, 0x2Du8, 0x31u8]
+    assert_parse_err(nbsp_hdr, .Invalid(.IllegalWhitespace))
+    let ideog_hdr: [u8; 12] = [0x62u8, 0x79u8, 0x74u8, 0x65u8, 0x73u8, 0x3Du8, 0x30u8, 0x2Du8, 0x31u8, 0xE3u8, 0x80u8, 0x80u8]
+    assert_parse_err(ideog_hdr, .Invalid(.IllegalWhitespace))
+}
+
+test "leading_zeros_and_30_digit_limit" {
+    assert_valid_eq("bytes=1-2", TEST_FILE_LENGTH, [ValidRange.new(1u64, 2u64)])
+    assert_valid_eq("bytes=01-2", TEST_FILE_LENGTH, [ValidRange.new(1u64, 2u64)])
+    assert_valid_eq("bytes=00001-2", TEST_FILE_LENGTH, [ValidRange.new(1u64, 2u64)])
+    assert_valid_eq(
+        "bytes=0-000000000000000000000000000015",
+        TEST_FILE_LENGTH,
+        [ValidRange.new(0u64, 15u64)],
+    )
+    assert_parse_err("bytes=0-0000000000000000000000000000015", .Rejected(.TooManyDigits))
+    assert_parse_err("bytes=0-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", .Rejected(.TooManyDigits))
+}
+
+test "u64_max_and_overflow_clamping" {
+    assert_valid_eq("bytes=0-18446744073709551615", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64)])
+    assert_valid_eq("bytes=0-18446744073709551615000000000", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64)])
+    assert_valid_eq("bytes=-18446744073709551615000000000", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64)])
+    assert_validate_err(
+        "bytes=18446744073709551615000000000-18446744073709551615000000000",
+        TEST_FILE_LENGTH,
+        .Unsatisfiable,
+    )
+    // 64-bit file size > 4 GiB
+    assert_valid_eq(
+        "bytes=4294967296-4294971391, -1024",
+        10_000_000_000u64,
+        [ValidRange.new(4_294_967_296u64, 4_294_971_391u64), ValidRange.new(9_999_998_976u64, 9_999_999_999u64)],
+    )
+}
+
+test "overflow_digits_with_trailing_garbage_rejected" {
+    assert_parse_err("bytes=0-99999999999999999999abc", .Invalid(.Unparseable))
+    assert_parse_err("bytes=0-99999999999999999999-5", .Invalid(.Unparseable))
+    assert_parse_err("bytes=0-99999999999999999999 5", .Invalid(.Unparseable))
+    assert_parse_err("bytes=-99999999999999999999abc", .Invalid(.Unparseable))
+    assert_parse_err("bytes=99999999999999999999abc-,0-1", .Invalid(.Unparseable))
+    assert_parse_err("bytes=0-18446744073709551615x", .Invalid(.Unparseable))
+}
+
+test "empty_comma_elements_cap_15" {
+    let exp: [ValidRange; 2] = [ValidRange.new(0u64, 1u64), ValidRange.new(3u64, 4u64)]
+    assert_valid_eq("bytes=0-1,,3-4,", TEST_FILE_LENGTH, exp)
+    assert_valid_eq("bytes=,0-1,,3-4", TEST_FILE_LENGTH, exp)
+    assert_valid_eq("bytes=0-1 , , 3-4", TEST_FILE_LENGTH, exp)
+    assert_valid_eq("bytes=0-1 ,,,,, 3-4", TEST_FILE_LENGTH, exp)
+    assert_valid_eq("bytes=0-1,,,,,,,,,,,,,,,3-4", TEST_FILE_LENGTH, exp)
+    assert_parse_err("bytes=0-1,,,,,,,,,,,,,,,,3-4", .Rejected(.TooManyUnparseable))
+}
+
+test "overlapping_single_pair_allowed" {
+    assert_valid_eq("bytes=500-700,601-999", TEST_FILE_LENGTH, [ValidRange.new(500u64, 700u64), ValidRange.new(601u64, 999u64)])
+    assert_valid_eq("bytes=0-1023, 500-800", TEST_FILE_LENGTH, [ValidRange.new(0u64, 1023u64), ValidRange.new(500u64, 800u64)])
+    assert_valid_eq("bytes=0-0, 0-15", TEST_FILE_LENGTH, [ValidRange.new(0u64, 0u64), ValidRange.new(0u64, 15u64)])
+    assert_valid_eq("bytes=0-20, 20-35", TEST_FILE_LENGTH, [ValidRange.new(0u64, 20u64), ValidRange.new(20u64, 35u64)])
+    assert_valid_eq(
+        "bytes=0-15, 10-20, 30-50",
+        512u64,
+        [ValidRange.new(0u64, 15u64), ValidRange.new(10u64, 20u64), ValidRange.new(30u64, 50u64)],
+    )
+    assert_valid_eq("bytes=0-, 5000-6000", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64), ValidRange.new(5000u64, 6000u64)])
+    assert_valid_eq("bytes=8000-9000, -1001", TEST_FILE_LENGTH, [ValidRange.new(8000u64, 9000u64), ValidRange.new(8999u64, 9999u64)])
+    assert_valid_eq("bytes=8000-9000, -1000", TEST_FILE_LENGTH, [ValidRange.new(8000u64, 9000u64), ValidRange.new(9000u64, 9999u64)])
+    assert_valid_eq("bytes=0-, -1", TEST_FILE_LENGTH, [ValidRange.new(0u64, 9999u64), ValidRange.new(9999u64, 9999u64)])
+}
+
+test "overlapping_multiple_pairs_rejected_closed_and_open" {
+    assert_validate_err("bytes=0-15, 10-20, 30-50, 45-", 512u64, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=0-1023, 500-800, 450-650", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=0-1023, 500-800, 1000-1001", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=0-1023, 500-800, 1000-", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=0-, 0-0, 0-15", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=0-20, 20-35, 35-", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=0-, 1-, 5000-6000", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+}
+
+test "overlapping_multiple_pairs_rejected_suffix_and_unsorted" {
+    assert_validate_err("bytes=8000-9000, -1001, -500", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=8000-9000, -1000, -400", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=0-, 5-6, -1", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+    assert_validate_err("bytes=500-600, 0-100, 50-150, 550-650", TEST_FILE_LENGTH, .Rejected(.TooManyOverlapping))
+}
+
+test "max_ranges_default_100_sorted_and_reversed" {
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    b1.push_str("bytes=")
+    let i: u64 = 0u64
+    while i < 100u64 {
+        if i > 0u64 {
+            b1.push_byte(0x2Cu8)
+        }
+        b1.push_u64(i * 2u64)
+        b1.push_byte(0x2Du8)
+        b1.push_u64(i * 2u64 + 1u64)
+        i += 1u64
+    }
+    let p1: ParsedRanges = parse_range_header(b1.view_of())?
+    let v1: Vec<ValidRange> = p1.validate(TEST_FILE_LENGTH)?
+    assert v1.len() == 100u64
+
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    b2.push_str("bytes=")
+    let k: u64 = 100u64
+    while k > 0u64 {
+        k -= 1u64
+        if k < 99u64 {
+            b2.push_byte(0x2Cu8)
+        }
+        b2.push_u64(k * 2u64)
+        b2.push_byte(0x2Du8)
+        b2.push_u64(k * 2u64 + 1u64)
+    }
+    let out2: [ValidRange; 100] = [ValidRange.new(0u64, 0u64); 100]
+    let n2: u64 = validate_ranges_into(b2.view_of(), TEST_FILE_LENGTH, mut out2)?
+    assert n2 == 100u64
+    assert out2[0u64] == ValidRange.new(198u64, 199u64)
+    assert out2[99u64] == ValidRange.new(0u64, 1u64)
+
+    b1.push_str(",200-201")
+    assert_parse_err(b1.view_of(), .Rejected(.TooMany))
+}
+
+test "max_ranges_configurable" {
+    let c_ok: ParsedRanges = parse_range_header_with_max_ranges("bytes=1-2", 1u64)?
+    assert c_ok.len() == 1u64
+    let c_err: Result<ParsedRanges, RangeError> = try parse_range_header_with_max_ranges("bytes=1-2,2-3", 1u64)
+    assert c_err == .Err(.Rejected(.TooMany))
+    let c_zero: Result<ParsedRanges, RangeError> = try parse_range_header_with_max_ranges("bytes=1-2", 0u64)
+    assert c_zero == .Err(.Rejected(.TooMany))
+}
+
+test "unsorted_above_stack_sort_limit_140_ranges" {
+    let b_ok: std.bytes.Bytes = std.bytes.Bytes.new()
+    b_ok.push_str("bytes=")
+    let k: u64 = 140u64
+    while k > 0u64 {
+        k -= 1u64
+        if k < 139u64 {
+            b_ok.push_byte(0x2Cu8)
+        }
+        b_ok.push_u64(k * 10u64)
+        b_ok.push_byte(0x2Du8)
+        b_ok.push_u64(k * 10u64 + 4u64)
+    }
+    let out: [ValidRange; 150] = [ValidRange.new(0u64, 0u64); 150]
+    let n: u64 = validate_ranges_into_with_max(b_ok.view_of(), 5000u64, 200u64, mut out)?
+    assert n == 140u64
+    assert out[0u64] == ValidRange.new(1390u64, 1394u64)
+    assert out[139u64] == ValidRange.new(0u64, 4u64)
+
+    b_ok.push_str(",2-6,12-16")
+    let res: Result<u64, RangeError> = try validate_ranges_into_with_max(b_ok.view_of(), 5000u64, 200u64, mut out)
+    assert res == .Err(.Rejected(.TooManyOverlapping))
+}
+
+test "parsed_ranges_try_new_invariants" {
+    let empty: Vec<SyntacticRange> = []
+    assert (try ParsedRanges.try_new(move empty)) == .Err(.Invalid(.NoNonempty))
+
+    let rev: Vec<SyntacticRange> = [SyntacticRange.indexed(10u64, 5u64)]
+    assert (try ParsedRanges.try_new(move rev)) == .Err(.Invalid(.Reversed))
+
+    let mixed: Vec<SyntacticRange> = [SyntacticRange.indexed(0u64, 3u64), SyntacticRange.indexed(10u64, 5u64)]
+    assert (try ParsedRanges.try_new(move mixed)) == .Err(.Invalid(.Reversed))
+
+    let p: ParsedRanges = parse_range_header("bytes=20-30, 0-15, -5")?
+    let items: Vec<SyntacticRange> = p.into_ranges()
+    let rebuilt: ParsedRanges = ParsedRanges.try_new(move items)?
+    assert rebuilt.len() == 3u64
+    assert !rebuilt.is_empty()
+    assert rebuilt.ranges()[0u64] == SyntacticRange.indexed(20u64, 30u64)
+    assert rebuilt.ranges()[1u64] == SyntacticRange.indexed(0u64, 15u64)
+    assert rebuilt.ranges()[2u64] == SyntacticRange.from_last(5u64)
+}
+
+test "range_iter_streaming_valid_and_errors" {
+    let hdr: str = "bytes= 0-99, 200-, -50, "
+    let it: RangeIter = RangeIter.new(hdr)?
+    assert it.next(hdr)? == .Some(SyntacticRange.indexed(0u64, 99u64))
+    assert it.next(hdr)? == .Some(SyntacticRange.from_start(200u64))
+    assert it.next(hdr)? == .Some(SyntacticRange.from_last(50u64))
+    assert it.next(hdr)? == .None
+    assert it.count_yielded() == 3u64
+
+    let bad_ws: str = "bytes=0-15 "
+    let it2: RangeIter = RangeIter.new(bad_ws)?
+    assert (try it2.next(bad_ws)) == .Err(.Invalid(.IllegalWhitespace))
+
+    let it3: RangeIter = RangeIter.new("bytes=,,")?
+    assert (try it3.next("bytes=,,")) == .Err(.Invalid(.NoNonempty))
+}
+
+test "validate_range_single_spec" {
+    assert validate_range(SyntacticRange.indexed(0u64, 499u64), 1000u64)? == ValidRange.new(0u64, 499u64)
+    assert validate_range(SyntacticRange.indexed(0u64, 9999u64), 100u64)? == ValidRange.new(0u64, 99u64)
+    assert validate_range(SyntacticRange.from_start(50u64), 100u64)? == ValidRange.new(50u64, 99u64)
+    assert validate_range(SyntacticRange.from_last(25u64), 100u64)? == ValidRange.new(75u64, 99u64)
+    assert validate_range(SyntacticRange.from_last(500u64), 100u64)? == ValidRange.new(0u64, 99u64)
+
+    assert (try validate_range(SyntacticRange.from_last(0u64), 100u64)) == .Err(.Unsatisfiable)
+    assert (try validate_range(SyntacticRange.from_start(100u64), 100u64)) == .Err(.Unsatisfiable)
+    assert (try validate_range(SyntacticRange.indexed(0u64, 0u64), 0u64)) == .Err(.Unsatisfiable)
+    assert (try validate_range(SyntacticRange.indexed(10u64, 5u64), 100u64)) == .Err(.Invalid(.Reversed))
+}
+
+test "buffer_too_small_on_slice_apis" {
+    let tiny: [ValidRange; 1] = [ValidRange.new(0u64, 0u64); 1]
+    assert (try validate_ranges_into("bytes=0-10, 20-30, 40-50", 100u64, mut tiny))
+        == .Err(.BufferTooSmall { needed: 3u64, available: 1u64 })
+
+    let tiny_syn: [SyntacticRange; 2] = [SyntacticRange.indexed(0u64, 0u64); 2]
+    assert (try parse_range_header_into("bytes=0-1, 2-3, 4-5", mut tiny_syn))
+        == .Err(.BufferTooSmall { needed: 3u64, available: 2u64 })
+
+    // Syntax error still wins over tiny buffer
+    assert (try validate_ranges_into("bytes=0-10, 20-30, bad", 100u64, mut tiny))
+        == .Err(.Invalid(.Unparseable))
+}
+
+test "coalesce_ranges_in_place_small_and_adjacent" {
+    let rs: [ValidRange; 6] = [
+        ValidRange.new(50u64, 60u64),
+        ValidRange.new(10u64, 20u64),
+        ValidRange.new(21u64, 30u64),
+        ValidRange.new(15u64, 25u64),
+        ValidRange.new(100u64, 100u64),
+        ValidRange.new(60u64, 70u64),
+    ]
+    let n: u64 = coalesce_ranges_in_place(mut rs, 6u64)
+    assert n == 3u64
+    assert rs[0u64] == ValidRange.new(10u64, 30u64)
+    assert rs[1u64] == ValidRange.new(50u64, 70u64)
+    assert rs[2u64] == ValidRange.new(100u64, 100u64)
+}
+
+test "coalesce_ranges_in_place_heapsort_and_u64_max" {
+    let bomb: [ValidRange; 40] = [ValidRange.new(0u64, 0u64); 40]
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let s: u64 = (39u64 - i) * 5u64
+        bomb[i] = ValidRange.new(s, s + 6u64)
+        i += 1u64
+    }
+    let m: u64 = coalesce_ranges_in_place(mut bomb, 40u64)
+    assert m == 1u64
+    assert bomb[0u64] == ValidRange.new(0u64, 201u64)
+
+    let edge: [ValidRange; 2] = [
+        ValidRange.new(std.u64.MAX - 10u64, std.u64.MAX - 1u64),
+        ValidRange.new(std.u64.MAX, std.u64.MAX),
+    ]
+    assert ValidRange.is_adjacent_or_overlapping(edge[0u64], edge[1u64])
+    assert coalesce_ranges_in_place(mut edge, 2u64) == 1u64
+    assert edge[0u64] == ValidRange.new(std.u64.MAX - 10u64, std.u64.MAX)
+}
+
+test "check_range_amplification_float_and_rational" {
+    let ok_ranges: [ValidRange; 2] = [ValidRange.new(0u64, 499u64), ValidRange.new(500u64, 999u64)]
+    assert check_range_amplification(ok_ranges, 1000u64, 1.0)? == 1000u64
+    assert check_range_amplification_ratio(ok_ranges, 1000u64, 1u64, 1u64)? == 1000u64
+
+    let bomb: [ValidRange; 3] = [
+        ValidRange.new(0u64, 999u64),
+        ValidRange.new(0u64, 999u64),
+        ValidRange.new(0u64, 999u64),
+    ]
+    assert (try check_range_amplification(bomb, 1000u64, 2.0))
+        == .Err(.ExcessiveAmplification { total_bytes: 3000u64, max_bytes: 2000u64 })
+    assert (try check_range_amplification_ratio(bomb, 1000u64, 3u64, 2u64))
+        == .Err(.ExcessiveAmplification { total_bytes: 3000u64, max_bytes: 1500u64 })
+    assert check_range_amplification(bomb, 1000u64, 3.0)? == 3000u64
+
+    let big_size: u64 = 10_000_000_000u64
+    let big_r: [ValidRange; 1] = [ValidRange.new(0u64, 4_999_999_999u64)]
+    assert check_range_amplification_ratio(big_r, big_size, 1u64, 2u64)? == 5_000_000_000u64
+}
+
+test "valid_range_methods_and_error_messages" {
+    let r: ValidRange = ValidRange.new(10u64, 19u64)
+    assert r.len() == 10u64
+    assert r.contains(10u64) && r.contains(19u64) && !r.contains(9u64) && !r.contains(20u64)
+    assert ValidRange.is_overlapping(r, ValidRange.new(19u64, 30u64))
+    assert !ValidRange.is_overlapping(r, ValidRange.new(20u64, 30u64))
+    assert ValidRange.is_adjacent_or_overlapping(r, ValidRange.new(20u64, 30u64))
+    assert !ValidRange.is_adjacent_or_overlapping(r, ValidRange.new(21u64, 30u64))
+    assert ValidRange.new(0u64, std.u64.MAX).len() == std.u64.MAX
+
+    assert RangeError.Unsatisfiable.message() == "range unsatisfiable"
+    assert RangeError.Invalid(.Reversed).message() == "range invalid: reversed"
+    assert RangeError.Rejected(.TooMany).message() == "range rejected: too many ranges"
+    assert RangeError.InvalidContentRange(.UnsatisfiedUnknownLength).message().len() > 0u64
+}

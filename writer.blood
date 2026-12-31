@@ -1,0 +1,386 @@
+/// Canonical zero-allocation slice formatters and owned `str` formatters for
+/// HTTP `Range`, `Content-Range`, `416` unsatisfiable responses, `Accept-Ranges`,
+/// and `multipart/byteranges` part headers (RFC 9110 §14).
+namespace http_range
+
+// ---------------------------------------------------------------------------
+// Internal Zero-Alloc Slice Write Primitives
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn write_slice_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 fails { RangeError } {
+    let n: u64 = src.len()
+    let avail: u64 = dst.len()
+    if pos > avail || n > avail - pos {
+        fail .BufferTooSmall { needed: pos + n, available: avail }
+    }
+    let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src)
+    pos + n
+}
+
+@inline
+priv fn write_slice_byte(mut dst: [u8], pos: u64, b: u8) -> u64 fails { RangeError } {
+    let avail: u64 = dst.len()
+    if pos >= avail {
+        fail .BufferTooSmall { needed: pos + 1u64, available: avail }
+    }
+    dst[pos] = b
+    pos + 1u64
+}
+
+/// Write `v` in ASCII base-10 into `dst[pos..]` with **0 heap allocations**.
+priv fn write_slice_u64(mut dst: [u8], pos: u64, v: u64) -> u64 fails { RangeError } {
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let cur: u64 = v
+    if cur == 0u64 {
+        tmp[0u64] = 0x30u8
+        len = 1u64
+    } else {
+        while cur > 0u64 {
+            tmp[len] = (0x30u64 + (cur % 10u64)).to_u8()
+            cur = cur / 10u64
+            len += 1u64
+        }
+    }
+    let avail: u64 = dst.len()
+    if pos > avail || len > avail - pos {
+        fail .BufferTooSmall { needed: pos + len, available: avail }
+    }
+    let i: u64 = 0u64
+    while i < len {
+        dst[pos + i] = tmp[len - 1u64 - i]
+        i += 1u64
+    }
+    pos + len
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice Formatters (`*_into`)
+// ---------------------------------------------------------------------------
+
+/// Format syntactic ranges into canonical `Range` header bytes (`bytes=0-499, 500-999`)
+/// inside `dst` with **0 heap allocations**.
+pub fn format_range_header_into(
+    ranges: [SyntacticRange],
+    mut dst: [u8],
+) -> u64 fails { RangeError } {
+    let n: u64 = ranges.len()
+    if n == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    let pos: u64 = write_slice_bytes(mut dst, 0u64, "bytes=")?
+    let i: u64 = 0u64
+    while i < n {
+        let r: SyntacticRange = ranges[i]
+        if r.is_reversed() {
+            fail .Invalid(.Reversed)
+        }
+        if i > 0u64 {
+            pos = write_slice_bytes(mut dst, pos, ", ")?
+        }
+        match r.start {
+            .Index(s) => {
+                pos = write_slice_u64(mut dst, pos, s)?
+                pos = write_slice_byte(mut dst, pos, 0x2Du8)?
+                match r.end {
+                    .Index(e) => {
+                        pos = write_slice_u64(mut dst, pos, e)?
+                    },
+                    .LastByte => (),
+                }
+            },
+            .FromLast(suffix) => {
+                pos = write_slice_byte(mut dst, pos, 0x2Du8)?
+                pos = write_slice_u64(mut dst, pos, suffix)?
+            },
+        }
+        i += 1u64
+    }
+    pos
+}
+
+/// Format validated inclusive ranges into canonical `Range` header bytes
+/// (`bytes=0-499, 500-999`) inside `dst` with **0 heap allocations**.
+pub fn format_valid_ranges_header_into(
+    ranges: [ValidRange],
+    mut dst: [u8],
+) -> u64 fails { RangeError } {
+    let n: u64 = ranges.len()
+    if n == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    let pos: u64 = write_slice_bytes(mut dst, 0u64, "bytes=")?
+    let i: u64 = 0u64
+    while i < n {
+        let r: ValidRange = ranges[i]
+        if r.start > r.end {
+            fail .Invalid(.Reversed)
+        }
+        if i > 0u64 {
+            pos = write_slice_bytes(mut dst, pos, ", ")?
+        }
+        pos = write_slice_u64(mut dst, pos, r.start)?
+        pos = write_slice_byte(mut dst, pos, 0x2Du8)?
+        pos = write_slice_u64(mut dst, pos, r.end)?
+        i += 1u64
+    }
+    pos
+}
+
+/// Format a [[ContentRange]] into canonical RFC 9110 §14.4 bytes inside `dst`
+/// with **0 heap allocations**.
+pub fn format_content_range_into(
+    cr: ContentRange,
+    mut dst: [u8],
+) -> u64 fails { RangeError } {
+    match cr {
+        .Bytes { start, end, complete_length } => {
+            if start > end {
+                fail .InvalidContentRange(.Reversed)
+            }
+            if complete_length is .Some(total) {
+                if total == 0u64 || end >= total {
+                    fail .InvalidContentRange(.OutOfBounds)
+                }
+            }
+            let pos: u64 = write_slice_bytes(mut dst, 0u64, "bytes ")?
+            pos = write_slice_u64(mut dst, pos, start)?
+            pos = write_slice_byte(mut dst, pos, 0x2Du8)?
+            pos = write_slice_u64(mut dst, pos, end)?
+            pos = write_slice_byte(mut dst, pos, 0x2Fu8)?
+            match complete_length {
+                .Some(total) => write_slice_u64(mut dst, pos, total)?,
+                .None => write_slice_byte(mut dst, pos, 0x2Au8)?,
+            }
+        },
+        .Unsatisfied { complete_length } => {
+            format_unsatisfiable_into(complete_length, mut dst)?
+        },
+    }
+}
+
+/// Format an HTTP `416 Range Not Satisfiable` `Content-Range` value
+/// (`bytes */<file_size>`) into `dst` with **0 heap allocations**.
+pub fn format_unsatisfiable_into(
+    file_size: u64,
+    mut dst: [u8],
+) -> u64 fails { RangeError } {
+    let pos: u64 = write_slice_bytes(mut dst, 0u64, "bytes */")?
+    write_slice_u64(mut dst, pos, file_size)?
+}
+
+/// Format an [[AcceptRanges]] value (`"bytes"` or `"none"`) into `dst` with
+/// **0 heap allocations**. Fails with [[RangeInvalid.Unparseable]] for `.Other`.
+pub fn format_accept_ranges_into(
+    ar: AcceptRanges,
+    mut dst: [u8],
+) -> u64 fails { RangeError } {
+    match ar {
+        .Bytes => write_slice_bytes(mut dst, 0u64, "bytes")?,
+        .None => write_slice_bytes(mut dst, 0u64, "none")?,
+        .Other => fail .Invalid(.Unparseable),
+    }
+}
+
+/// Format an RFC 9110 §14.6 `multipart/byteranges` part header into `dst` with
+/// **0 heap allocations**:
+///
+/// ```text
+/// --<boundary>\r\n
+/// Content-Type: <content_type>\r\n
+/// Content-Range: bytes <start>-<end>/<total>\r\n
+/// \r\n
+/// ```
+pub fn format_multipart_part_header_into(
+    boundary: [u8],
+    content_type: [u8],
+    start: u64,
+    end: u64,
+    total: u64,
+    mut dst: [u8],
+) -> u64 fails { RangeError } {
+    if boundary.len() == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    if start > end {
+        fail .InvalidContentRange(.Reversed)
+    }
+    if total == 0u64 || end >= total {
+        fail .InvalidContentRange(.OutOfBounds)
+    }
+    let pos: u64 = write_slice_bytes(mut dst, 0u64, "--")?
+    pos = write_slice_bytes(mut dst, pos, boundary)?
+    pos = write_slice_bytes(mut dst, pos, "\r\nContent-Type: ")?
+    pos = write_slice_bytes(mut dst, pos, content_type)?
+    pos = write_slice_bytes(mut dst, pos, "\r\nContent-Range: bytes ")?
+    pos = write_slice_u64(mut dst, pos, start)?
+    pos = write_slice_byte(mut dst, pos, 0x2Du8)?
+    pos = write_slice_u64(mut dst, pos, end)?
+    pos = write_slice_byte(mut dst, pos, 0x2Fu8)?
+    pos = write_slice_u64(mut dst, pos, total)?
+    write_slice_bytes(mut dst, pos, "\r\n\r\n")?
+}
+
+/// Format the closing `multipart/byteranges` delimiter `--<boundary>--\r\n`
+/// into `dst` with **0 heap allocations**.
+pub fn format_multipart_closing_into(
+    boundary: [u8],
+    mut dst: [u8],
+) -> u64 fails { RangeError } {
+    if boundary.len() == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    let pos: u64 = write_slice_bytes(mut dst, 0u64, "--")?
+    pos = write_slice_bytes(mut dst, pos, boundary)?
+    write_slice_bytes(mut dst, pos, "--\r\n")?
+}
+
+// ---------------------------------------------------------------------------
+// Owned `str` Formatters
+// ---------------------------------------------------------------------------
+
+/// Format syntactic ranges into an owned canonical `Range` header `str`.
+pub fn format_range_header(ranges: [SyntacticRange]) -> str fails { RangeError } {
+    let n: u64 = ranges.len()
+    if n == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 + n * 16u64)
+    buf.push_str("bytes=")
+    let i: u64 = 0u64
+    while i < n {
+        let r: SyntacticRange = ranges[i]
+        if r.is_reversed() {
+            fail .Invalid(.Reversed)
+        }
+        if i > 0u64 {
+            buf.push_str(", ")
+        }
+        match r.start {
+            .Index(s) => {
+                buf.push_u64(s)
+                buf.push_byte(0x2Du8)
+                match r.end {
+                    .Index(e) => buf.push_u64(e),
+                    .LastByte => (),
+                }
+            },
+            .FromLast(suffix) => {
+                buf.push_byte(0x2Du8)
+                buf.push_u64(suffix)
+            },
+        }
+        i += 1u64
+    }
+    buf.into_str_lossy()
+}
+
+/// Format validated inclusive ranges into an owned canonical `Range` header `str`.
+pub fn format_valid_ranges_header(ranges: [ValidRange]) -> str fails { RangeError } {
+    let n: u64 = ranges.len()
+    if n == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6u64 + n * 16u64)
+    buf.push_str("bytes=")
+    let i: u64 = 0u64
+    while i < n {
+        let r: ValidRange = ranges[i]
+        if r.start > r.end {
+            fail .Invalid(.Reversed)
+        }
+        if i > 0u64 {
+            buf.push_str(", ")
+        }
+        buf.push_u64(r.start)
+        buf.push_byte(0x2Du8)
+        buf.push_u64(r.end)
+        i += 1u64
+    }
+    buf.into_str_lossy()
+}
+
+/// Format a [[ContentRange]] into an owned canonical `Content-Range` header `str`.
+pub fn format_content_range(cr: ContentRange) -> str fails { RangeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    match cr {
+        .Bytes { start, end, complete_length } => {
+            if start > end {
+                fail .InvalidContentRange(.Reversed)
+            }
+            if complete_length is .Some(total) {
+                if total == 0u64 || end >= total {
+                    fail .InvalidContentRange(.OutOfBounds)
+                }
+            }
+            buf.push_str("bytes ")
+            buf.push_u64(start)
+            buf.push_byte(0x2Du8)
+            buf.push_u64(end)
+            buf.push_byte(0x2Fu8)
+            match complete_length {
+                .Some(total) => buf.push_u64(total),
+                .None => buf.push_byte(0x2Au8),
+            }
+        },
+        .Unsatisfied { complete_length } => {
+            buf.push_str("bytes */")
+            buf.push_u64(complete_length)
+        },
+    }
+    buf.into_str_lossy()
+}
+
+/// Format an HTTP `416 Range Not Satisfiable` `Content-Range` header `str`
+/// (`"bytes */<file_size>"`).
+pub fn format_unsatisfiable(file_size: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    buf.push_str("bytes */")
+    buf.push_u64(file_size)
+    buf.into_str_lossy()
+}
+
+/// Format an RFC 9110 §14.6 `multipart/byteranges` part header into an owned `str`.
+pub fn format_multipart_part_header(
+    boundary: [u8],
+    content_type: [u8],
+    start: u64,
+    end: u64,
+    total: u64,
+) -> str fails { RangeError } {
+    if boundary.len() == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    if start > end {
+        fail .InvalidContentRange(.Reversed)
+    }
+    if total == 0u64 || end >= total {
+        fail .InvalidContentRange(.OutOfBounds)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + boundary.len() + content_type.len())
+    buf.push_str("--")
+    buf.push_bytes(boundary)
+    buf.push_str("\r\nContent-Type: ")
+    buf.push_bytes(content_type)
+    buf.push_str("\r\nContent-Range: bytes ")
+    buf.push_u64(start)
+    buf.push_byte(0x2Du8)
+    buf.push_u64(end)
+    buf.push_byte(0x2Fu8)
+    buf.push_u64(total)
+    buf.push_str("\r\n\r\n")
+    buf.into_str_lossy()
+}
+
+/// Format the closing `multipart/byteranges` delimiter `--<boundary>--\r\n` as an owned `str`.
+pub fn format_multipart_closing(boundary: [u8]) -> str fails { RangeError } {
+    if boundary.len() == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(boundary.len() + 6u64)
+    buf.push_str("--")
+    buf.push_bytes(boundary)
+    buf.push_str("--\r\n")
+    buf.into_str_lossy()
+}

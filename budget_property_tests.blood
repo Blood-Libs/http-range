@@ -1,0 +1,369 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property
+/// round-trip & differential tests, and zero-trap fuzz tests for `http_range`.
+namespace http_range
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Zero-Allocation Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_range_iter() -> u64 fails { RangeError } {
+    let hdr: str = "bytes= 0-1048575, 2097152-4194303, 8388608-, -65536"
+    let it: RangeIter = RangeIter.new(hdr)?
+    let total: u64 = 0u64
+    loop {
+        let .Some(spec) = it.next(hdr)? else { break }
+        let vr: ValidRange = validate_range(spec, 16_777_216u64)?
+        total += vr.len()
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_parse_range_header_into() -> u64 fails { RangeError } {
+    let hdr: str = "BYTES=0-499, 500-999, 1500-, -250"
+    let out: [SyntacticRange; 16] = [SyntacticRange.indexed(0u64, 0u64); 16]
+    let n: u64 = parse_range_header_into(hdr, mut out)?
+    assert n == 4u64
+    assert out[0u64] == SyntacticRange.indexed(0u64, 499u64)
+    assert out[3u64] == SyntacticRange.from_last(250u64)
+    n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_validate_ranges_into() -> u64 fails { RangeError } {
+    let out: [ValidRange; 16] = [ValidRange.new(0u64, 0u64); 16]
+    // Sorted multi-range + suffix + open-ended + clamping
+    let n1: u64 = validate_ranges_into("bytes=0-99, 200-299, 500-999999, -128", 10_000u64, mut out)?
+    assert n1 == 4u64
+
+    // Unsorted multi-range (exercises stack-sort zero-alloc overlap check)
+    let n2: u64 = validate_ranges_into("bytes=5000-6000, 100-200, 8000-8500, 150-250", 10_000u64, mut out)?
+    assert n2 == 4u64
+    assert out[0u64] == ValidRange.new(5000u64, 6000u64)
+
+    // Empty-file suffix range
+    let n3: u64 = validate_ranges_into("bytes=-1", 0u64, mut out)?
+    assert n3 == 0u64
+
+    n1 + n2 + n3
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_coalesce_and_amplification() -> u64 fails { RangeError } {
+    let rs: [ValidRange; 8] = [
+        ValidRange.new(100u64, 150u64),
+        ValidRange.new(0u64, 49u64),
+        ValidRange.new(50u64, 99u64),
+        ValidRange.new(200u64, 300u64),
+        ValidRange.new(250u64, 350u64),
+        ValidRange.new(151u64, 199u64),
+        ValidRange.new(500u64, 599u64),
+        ValidRange.new(400u64, 499u64),
+    ]
+    let amp: u64 = check_range_amplification(rs, 1000u64, 1.5)?
+    let amp2: u64 = check_range_amplification_ratio(rs, 1000u64, 3u64, 2u64)?
+    assert amp == amp2
+    let m: u64 = coalesce_ranges_in_place(mut rs, 8u64)
+    assert m == 2u64
+    assert rs[0u64] == ValidRange.new(0u64, 350u64)
+    assert rs[1u64] == ValidRange.new(400u64, 599u64)
+    m
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_content_range_and_accept_ranges() -> u64 fails { RangeError } {
+    let c1: ContentRange = parse_content_range("bytes 0-499/1234")?
+    let c2: ContentRange = parse_content_range("bytes 0-499/*")?
+    let c3: ContentRange = parse_content_range("bytes */1234")?
+    let a1: AcceptRanges = parse_accept_ranges("bytes")?
+    let a2: AcceptRanges = parse_accept_ranges("none")?
+    assert a1 == .Bytes && a2 == .None
+    (c1.range_len() ?? 0u64) + (c2.range_len() ?? 0u64) + (c3.complete_length() ?? 0u64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_format_range_and_content_range() -> u64 fails { RangeError } {
+    let specs: [SyntacticRange; 3] = [
+        SyntacticRange.indexed(0u64, 1023u64),
+        SyntacticRange.from_start(4096u64),
+        SyntacticRange.from_last(512u64),
+    ]
+    let buf: [u8; 256] = [0u8; 256]
+    let n1: u64 = format_range_header_into(specs, mut buf)?
+    let cr: ContentRange = ContentRange.bytes(0u64, 1023u64, .Some(65536u64))?
+    let n2: u64 = format_content_range_into(cr, mut buf)?
+    let n3: u64 = format_unsatisfiable_into(65536u64, mut buf)?
+    let n4: u64 = format_multipart_part_header_into("bnd42", "application/pdf", 0u64, 1023u64, 65536u64, mut buf)?
+    n1 + n2 + n3 + n4
+}
+
+test "budget_zero_alloc_range_iter" {
+    assert proof_zero_alloc_range_iter()? > 0u64
+}
+
+test "budget_zero_alloc_parse_range_header_into" {
+    assert proof_zero_alloc_parse_range_header_into()? == 4u64
+}
+
+test "budget_zero_alloc_validate_ranges_into" {
+    assert proof_zero_alloc_validate_ranges_into()? == 8u64
+}
+
+test "budget_zero_alloc_coalesce_and_amplification" {
+    assert proof_zero_alloc_coalesce_and_amplification()? == 2u64
+}
+
+test "budget_zero_alloc_content_range_and_accept_ranges" {
+    assert proof_zero_alloc_content_range_and_accept_ranges()? == 2234u64
+}
+
+test "budget_zero_alloc_format_range_and_content_range" {
+    assert proof_zero_alloc_format_range_and_content_range()? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property Tests & Differential Proofs
+// ---------------------------------------------------------------------------
+
+test "property_range_format_parse_roundtrip_and_differential" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = 1u64 + t.pick(8u64)
+    let file_size: u64 = match t.pick(5u64) {
+        0u64 => 0u64,
+        1u64 => 1u64,
+        2u64 => 100u64 + t.pick(10_000u64),
+        3u64 => 5_000_000_000u64 + t.pick(1_000_000u64),
+        _ => std.u64.MAX,
+    }
+    let specs: [SyntacticRange; 8] = [SyntacticRange.indexed(0u64, 0u64); 8]
+    let i: u64 = 0u64
+    while i < count {
+        let kind: u64 = t.pick(3u64)
+        if kind == 0u64 {
+            let a: u64 = t.pick(20_000u64)
+            let b: u64 = a + t.pick(5_000u64)
+            specs[i] = SyntacticRange.indexed(a, b)
+        } else if kind == 1u64 {
+            specs[i] = SyntacticRange.from_start(t.pick(20_000u64))
+        } else {
+            specs[i] = SyntacticRange.from_last(t.pick(20_000u64))
+        }
+        i += 1u64
+    }
+
+    let wire: [u8; 512] = [0u8; 512]
+    let wlen: u64 = format_range_header_into(specs[0u64..count], mut wire)?
+    let slice: [u8] = wire[0u64..wlen]
+
+    // Parse round-trip must recover exact SyntacticRange sequence
+    let parsed_syn: [SyntacticRange; 8] = [SyntacticRange.indexed(0u64, 0u64); 8]
+    let pn: u64 = parse_range_header_into(slice, mut parsed_syn)?
+    assert pn == count
+    let j: u64 = 0u64
+    while j < count {
+        assert parsed_syn[j] == specs[j]
+        j += 1u64
+    }
+
+    // Differential equivalence: owned ParsedRanges.validate vs zero-alloc validate_ranges_into
+    let owned: ParsedRanges = parse_range_header(slice)?
+    let r_owned: Result<Vec<ValidRange>, RangeError> = try owned.validate(file_size)
+    let vbuf: [ValidRange; 8] = [ValidRange.new(0u64, 0u64); 8]
+    let r_zero: Result<u64, RangeError> = try validate_ranges_into(slice, file_size, mut vbuf)
+
+    match r_owned {
+        .Ok(v) => match r_zero {
+            .Ok(zn) => {
+                assert v.len() == zn
+                let k: u64 = 0u64
+                while k < zn {
+                    assert v[k] == vbuf[k]
+                    assert v[k].start <= v[k].end
+                    assert v[k].end < file_size
+                    k += 1u64
+                }
+            },
+            .Err(_) => assert false,
+        },
+        .Err(e1) => match r_zero {
+            .Err(e2) => assert e1 == e2,
+            .Ok(_) => assert false,
+        },
+    }
+}
+
+test "property_coalesce_invariants_and_idempotence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(36u64)
+    let rs: [ValidRange; 36] = [ValidRange.new(0u64, 0u64); 36]
+    let orig: [ValidRange; 36] = [ValidRange.new(0u64, 0u64); 36]
+    let i: u64 = 0u64
+    while i < n {
+        let s: u64 = t.pick(200u64)
+        let e: u64 = s + t.pick(40u64)
+        let r: ValidRange = ValidRange.new(s, e)
+        rs[i] = r
+        orig[i] = r
+        i += 1u64
+    }
+
+    let m: u64 = coalesce_ranges_in_place(mut rs, n)
+    assert m <= n
+
+    // Strictly sorted and non-adjacent
+    let k: u64 = 1u64
+    while k < m {
+        assert rs[k - 1u64].end + 1u64 < rs[k].start
+        k += 1u64
+    }
+
+    // Exact coverage equivalence on every byte in 0..250
+    let b: u64 = 0u64
+    while b < 250u64 {
+        let in_orig: bool = false
+        let oi: u64 = 0u64
+        while oi < n {
+            if orig[oi].contains(b) {
+                in_orig = true
+                break
+            }
+            oi += 1u64
+        }
+        let in_coal: bool = false
+        let ci: u64 = 0u64
+        while ci < m {
+            if rs[ci].contains(b) {
+                in_coal = true
+                break
+            }
+            ci += 1u64
+        }
+        assert in_orig == in_coal
+        b += 1u64
+    }
+
+    // Idempotence
+    let m2: u64 = coalesce_ranges_in_place(mut rs, m)
+    assert m2 == m
+}
+
+test "property_content_range_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode: u64 = t.pick(3u64)
+    let cr: ContentRange = if mode == 0u64 {
+        let start: u64 = t.pick(1_000_000u64)
+        let end: u64 = start + t.pick(1_000_000u64)
+        let total: u64 = end + 1u64 + t.pick(1_000_000u64)
+        ContentRange.bytes(start, end, .Some(total))?
+    } else if mode == 1u64 {
+        let start: u64 = t.pick(1_000_000u64)
+        let end: u64 = start + t.pick(1_000_000u64)
+        ContentRange.bytes(start, end, .None)?
+    } else {
+        ContentRange.unsatisfied(t.pick(10_000_000u64))
+    }
+
+    let buf: [u8; 96] = [0u8; 96]
+    let n: u64 = format_content_range_into(cr, mut buf)?
+    let decoded: ContentRange = parse_content_range(buf[0u64..n])?
+    assert decoded == cr
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_range_like_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let len: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity(len + 6u64)
+    let prefix_mode: u64 = t.pick(4u64)
+    if prefix_mode == 0u64 {
+        out.push(0x62u8)
+        out.push(0x79u8)
+        out.push(0x74u8)
+        out.push(0x65u8)
+        out.push(0x73u8)
+        out.push(0x3Du8)
+    } else if prefix_mode == 1u64 {
+        out.push(0x62u8)
+        out.push(0x79u8)
+        out.push(0x74u8)
+        out.push(0x65u8)
+        out.push(0x73u8)
+        out.push(0x20u8)
+    }
+    let alphabet: [u8; 20] = [
+        0x30u8, 0x31u8, 0x35u8, 0x39u8,
+        0x2Du8, 0x2Cu8, 0x2Fu8, 0x2Au8,
+        0x20u8, 0x09u8, 0x0Au8, 0x0Du8,
+        0x2Bu8, 0x3Du8, 0x62u8, 0x7Au8,
+        0xC2u8, 0xA0u8, 0xE3u8, 0xFFu8,
+    ]
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = if t.pick(4u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            alphabet[t.pick(20u64)]
+        }
+        out.push(b)
+        i += 1u64
+    }
+    out
+}
+
+test "fuzz_arbitrary_and_structured_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_range_like_bytes(mut t, 140u64)
+    let sl: [u8] = raw.view_of()
+
+    let syn: [SyntacticRange; 128] = [SyntacticRange.indexed(0u64, 0u64); 128]
+    let vr: [ValidRange; 128] = [ValidRange.new(0u64, 0u64); 128]
+
+    let _ = try parse_range_header_into(sl, mut syn)
+    let r_owned: Result<ParsedRanges, RangeError> = try parse_range_header(sl)
+
+    // Test validation across key file_size boundaries: 0, 1, 1000, u64::MAX
+    let sizes: [u64; 4] = [0u64, 1u64, 1000u64, std.u64.MAX]
+    let si: u64 = 0u64
+    while si < 4u64 {
+        let sz: u64 = sizes[si]
+        let r_z: Result<u64, RangeError> = try validate_ranges_into(sl, sz, mut vr)
+        match r_owned {
+            .Ok(ref_p) => {
+                let r_o: Result<Vec<ValidRange>, RangeError> = try ref_p.validate(sz)
+                match r_o {
+                    .Ok(vo) => match r_z {
+                        .Ok(zn) => assert vo.len() == zn,
+                        .Err(_) => assert false,
+                    },
+                    .Err(eo) => match r_z {
+                        .Err(ez) => assert eo == ez,
+                        .Ok(_) => assert false,
+                    },
+                }
+            },
+            .Err(ep) => match r_z {
+                .Err(ez) => assert ep == ez,
+                .Ok(_) => assert false,
+            },
+        }
+        si += 1u64
+    }
+
+    // Streaming RangeIter, Content-Range, Accept-Ranges never trap
+    if (try RangeIter.new(sl)) is .Ok(it0) {
+        let it: RangeIter = it0
+        let steps: u64 = 0u64
+        while steps < 110u64 {
+            if (try it.next(sl)) is .Ok(.Some(_)) {
+                steps += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    let _ = try parse_content_range(sl)
+    let _ = try parse_accept_ranges(sl)
+}

@@ -1,0 +1,203 @@
+/// Tests for RFC 9110 §14.3–14.6 `Content-Range`, `Accept-Ranges`,
+/// canonical `Range`/`Content-Range`/`416`/`multipart/byteranges` formatters,
+/// and strict round-trip verification.
+namespace http_range
+
+test "content_range_satisfied_known_and_unknown_length" {
+    let c1: ContentRange = parse_content_range("bytes 0-499/1234")?
+    assert c1 == ContentRange.Bytes { start: 0u64, end: 499u64, complete_length: .Some(1234u64) }
+    assert c1.range_len() == .Some(500u64)
+    assert c1.complete_length() == .Some(1234u64)
+
+    let c2: ContentRange = parse_content_range("bytes 0-499/*")?
+    assert c2 == ContentRange.Bytes { start: 0u64, end: 499u64, complete_length: .None }
+    assert c2.range_len() == .Some(500u64)
+    assert c2.complete_length() == .None
+
+    let c5: ContentRange = parse_content_range("Bytes 0-0/1")?
+    assert c5 == ContentRange.Bytes { start: 0u64, end: 0u64, complete_length: .Some(1u64) }
+}
+
+test "content_range_unsatisfied_and_64bit_sizes" {
+    let c3: ContentRange = parse_content_range("bytes */1234")?
+    assert c3 == ContentRange.Unsatisfied { complete_length: 1234u64 }
+    assert c3.range_len() == .None
+    assert c3.complete_length() == .Some(1234u64)
+
+    let c4: ContentRange = parse_content_range("BYTES */0")?
+    assert c4 == ContentRange.Unsatisfied { complete_length: 0u64 }
+
+    let c6: ContentRange = parse_content_range("bytes 4294967296-8589934591/10000000000")?
+    assert c6 == ContentRange.Bytes {
+        start: 4_294_967_296u64,
+        end: 8_589_934_591u64,
+        complete_length: .Some(10_000_000_000u64),
+    }
+    let c7: ContentRange = parse_content_range("bytes */18446744073709551615")?
+    assert c7 == ContentRange.Unsatisfied { complete_length: std.u64.MAX }
+}
+
+test "content_range_rejects_star_slash_star_and_wrong_unit" {
+    assert (try parse_content_range("bytes */*")) == .Err(.InvalidContentRange(.UnsatisfiedUnknownLength))
+    assert (try parse_content_range("")) == .Err(.InvalidContentRange(.DoesNotStartWithUnit))
+    assert (try parse_content_range("items 0-5/10")) == .Err(.InvalidContentRange(.DoesNotStartWithUnit))
+    assert (try parse_content_range("bytes=0-5/10")) == .Err(.InvalidContentRange(.DoesNotStartWithUnit))
+    assert (try parse_content_range("bytes\t0-5/10")) == .Err(.InvalidContentRange(.DoesNotStartWithUnit))
+}
+
+test "content_range_rejects_reversed_and_out_of_bounds" {
+    assert (try parse_content_range("bytes 500-499/1000")) == .Err(.InvalidContentRange(.Reversed))
+    assert (try parse_content_range("bytes 500-499/*")) == .Err(.InvalidContentRange(.Reversed))
+    assert (try parse_content_range("bytes 0-1000/1000")) == .Err(.InvalidContentRange(.OutOfBounds))
+    assert (try parse_content_range("bytes 0-1001/1000")) == .Err(.InvalidContentRange(.OutOfBounds))
+    assert (try parse_content_range("bytes 0-0/0")) == .Err(.InvalidContentRange(.OutOfBounds))
+}
+
+test "content_range_rejects_malformed_structure_and_overflow" {
+    assert (try parse_content_range("bytes ")) == .Err(.InvalidContentRange(.InvalidRange))
+    assert (try parse_content_range("bytes 0-10")) == .Err(.InvalidContentRange(.InvalidRange))
+    assert (try parse_content_range("bytes 0-10/")) == .Err(.InvalidContentRange(.InvalidRange))
+    assert (try parse_content_range("bytes -10/20")) == .Err(.InvalidContentRange(.InvalidRange))
+    assert (try parse_content_range("bytes 0-/20")) == .Err(.InvalidContentRange(.InvalidRange))
+    assert (try parse_content_range("bytes +0-5/10")) == .Err(.InvalidContentRange(.InvalidNumber))
+    assert (try parse_content_range("bytes 0-5/10 ")) == .Err(.InvalidContentRange(.InvalidNumber))
+    assert (try parse_content_range("bytes 0-5/18446744073709551616")) == .Err(.InvalidContentRange(.InvalidNumber))
+    assert (try parse_content_range("bytes */18446744073709551616")) == .Err(.InvalidContentRange(.InvalidNumber))
+    assert (try parse_content_range("bytes 0-5/10/20")) == .Err(.InvalidContentRange(.InvalidNumber))
+}
+
+test "content_range_constructors_validation" {
+    let ok: ContentRange = ContentRange.bytes(10u64, 20u64, .Some(100u64))?
+    assert ok == ContentRange.Bytes { start: 10u64, end: 20u64, complete_length: .Some(100u64) }
+    assert (try ContentRange.bytes(21u64, 20u64, .Some(100u64))) == .Err(.InvalidContentRange(.Reversed))
+    assert (try ContentRange.bytes(10u64, 100u64, .Some(100u64))) == .Err(.InvalidContentRange(.OutOfBounds))
+    assert ContentRange.unsatisfied(42u64) == ContentRange.Unsatisfied { complete_length: 42u64 }
+}
+
+test "accept_ranges_valid_tokens" {
+    assert parse_accept_ranges("bytes")? == .Bytes
+    assert parse_accept_ranges("BYTES")? == .Bytes
+    assert parse_accept_ranges("  Bytes \t")? == .Bytes
+    assert parse_accept_ranges("none")? == .None
+    assert parse_accept_ranges("NONE")? == .None
+    assert parse_accept_ranges("items")? == .Other
+    assert parse_accept_ranges("items, records")? == .Other
+    assert parse_accept_ranges("items, bytes")? == .Bytes
+}
+
+test "accept_ranges_invalid_inputs" {
+    assert (try parse_accept_ranges("")) == .Err(.Invalid(.NoNonempty))
+    assert (try parse_accept_ranges("   ")) == .Err(.Invalid(.NoNonempty))
+    assert (try parse_accept_ranges("none, bytes")) == .Err(.Invalid(.Unparseable))
+    assert (try parse_accept_ranges("bytes;foo")) == .Err(.Invalid(.Unparseable))
+    assert (try parse_accept_ranges("bad unit")) == .Err(.Invalid(.Unparseable))
+}
+
+test "format_range_headers_roundtrip" {
+    let specs: [SyntacticRange; 3] = [
+        SyntacticRange.indexed(0u64, 499u64),
+        SyntacticRange.from_start(1000u64),
+        SyntacticRange.from_last(256u64),
+    ]
+    let owned: str = format_range_header(specs)?
+    assert owned == "bytes=0-499, 1000-, -256"
+
+    let dst: [u8; 64] = [0u8; 64]
+    let n: u64 = format_range_header_into(specs, mut dst)?
+    assert std.bytes.eq(dst[0u64..n], owned)
+
+    let parsed: ParsedRanges = parse_range_header(dst[0u64..n])?
+    assert parsed.len() == 3u64
+    assert parsed.ranges()[0u64] == specs[0u64]
+    assert parsed.ranges()[1u64] == specs[1u64]
+    assert parsed.ranges()[2u64] == specs[2u64]
+}
+
+test "format_valid_ranges_and_errors" {
+    let dst: [u8; 64] = [0u8; 64]
+    let vr: [ValidRange; 2] = [ValidRange.new(0u64, 99u64), ValidRange.new(500u64, 999u64)]
+    assert format_valid_ranges_header(vr)? == "bytes=0-99, 500-999"
+    let vn: u64 = format_valid_ranges_header_into(vr, mut dst)?
+    assert std.bytes.eq(dst[0u64..vn], "bytes=0-99, 500-999")
+
+    let empty_specs: [SyntacticRange; 0] = []
+    assert (try format_range_header(empty_specs)) == .Err(.Invalid(.NoNonempty))
+    let bad_rev: [SyntacticRange; 1] = [SyntacticRange.indexed(10u64, 5u64)]
+    assert (try format_range_header(bad_rev)) == .Err(.Invalid(.Reversed))
+    let small: [u8; 8] = [0u8; 8]
+    assert (try format_valid_ranges_header_into(vr, mut small)) is .Err(.BufferTooSmall { .. })
+}
+
+test "format_content_range_and_unsatisfiable_roundtrip" {
+    let dst: [u8; 64] = [0u8; 64]
+
+    let c1: ContentRange = ContentRange.bytes(0u64, 499u64, .Some(1234u64))?
+    assert format_content_range(c1)? == "bytes 0-499/1234"
+    let n1: u64 = format_content_range_into(c1, mut dst)?
+    assert std.bytes.eq(dst[0u64..n1], "bytes 0-499/1234")
+    assert parse_content_range(dst[0u64..n1])? == c1
+
+    let c2: ContentRange = ContentRange.bytes(0u64, 499u64, .None)?
+    assert format_content_range(c2)? == "bytes 0-499/*"
+    let n2: u64 = format_content_range_into(c2, mut dst)?
+    assert parse_content_range(dst[0u64..n2])? == c2
+
+    let c3: ContentRange = ContentRange.unsatisfied(1234u64)
+    assert format_content_range(c3)? == "bytes */1234"
+    assert format_unsatisfiable(1234u64) == "bytes */1234"
+    let n3: u64 = format_unsatisfiable_into(1234u64, mut dst)?
+    assert std.bytes.eq(dst[0u64..n3], "bytes */1234")
+    assert parse_content_range(dst[0u64..n3])? == c3
+}
+
+test "format_accept_ranges_slice" {
+    let dst: [u8; 16] = [0u8; 16]
+    let na: u64 = format_accept_ranges_into(.Bytes, mut dst)?
+    assert std.bytes.eq(dst[0u64..na], "bytes")
+    let nb: u64 = format_accept_ranges_into(.None, mut dst)?
+    assert std.bytes.eq(dst[0u64..nb], "none")
+    assert (try format_accept_ranges_into(.Other, mut dst)) == .Err(.Invalid(.Unparseable))
+    let tiny: [u8; 2] = [0u8; 2]
+    assert (try format_accept_ranges_into(.Bytes, mut tiny)) == .Err(.BufferTooSmall { needed: 5u64, available: 2u64 })
+}
+
+test "format_multipart_byteranges_part_and_closing" {
+    let expected: str = "--3d6b6a416f9b5\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-1048575/52428800\r\n\r\n"
+    let owned: str = format_multipart_part_header(
+        "3d6b6a416f9b5",
+        "video/mp4",
+        0u64,
+        1_048_575u64,
+        52_428_800u64,
+    )?
+    assert owned == expected
+
+    let dst: [u8; 128] = [0u8; 128]
+    let n: u64 = format_multipart_part_header_into(
+        "3d6b6a416f9b5",
+        "video/mp4",
+        0u64,
+        1_048_575u64,
+        52_428_800u64,
+        mut dst,
+    )?
+    assert std.bytes.eq(dst[0u64..n], expected)
+
+    let close_owned: str = format_multipart_closing("3d6b6a416f9b5")?
+    assert close_owned == "--3d6b6a416f9b5--\r\n"
+    let cn: u64 = format_multipart_closing_into("3d6b6a416f9b5", mut dst)?
+    assert std.bytes.eq(dst[0u64..cn], close_owned)
+}
+
+test "format_multipart_byteranges_errors" {
+    assert (try format_multipart_part_header("", "text/plain", 0u64, 10u64, 20u64))
+        == .Err(.Invalid(.NoNonempty))
+    assert (try format_multipart_part_header("b", "text/plain", 15u64, 10u64, 20u64))
+        == .Err(.InvalidContentRange(.Reversed))
+    assert (try format_multipart_part_header("b", "text/plain", 0u64, 20u64, 20u64))
+        == .Err(.InvalidContentRange(.OutOfBounds))
+    assert (try format_multipart_closing("")) == .Err(.Invalid(.NoNonempty))
+    let tiny: [u8; 10] = [0u8; 10]
+    assert (try format_multipart_part_header_into("bnd", "text/plain", 0u64, 5u64, 10u64, mut tiny))
+        is .Err(.BufferTooSmall { .. })
+}

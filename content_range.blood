@@ -1,0 +1,279 @@
+/// Zero-allocation RFC 9110 §14.3–14.4 `Content-Range` and `Accept-Ranges` codecs.
+namespace http_range
+
+/// Parsed RFC 9110 §14.4 `Content-Range` byte-range response header.
+@derive(Copy, Eq, Show)
+pub enum ContentRange {
+    /// Satisfied byte range: `bytes <start>-<end>/<complete_length | *>`.
+    /// Invariants: `start <= end`, and if `complete_length` is `.Some(total)` then `end < total`.
+    Bytes { start: u64, end: u64, complete_length: Option<u64> }
+    /// Unsatisfied range (`416 Range Not Satisfiable`): `bytes */<complete_length>`.
+    Unsatisfied { complete_length: u64 }
+}
+
+/// Construct a validated [[ContentRange.Bytes]].
+pub fn ContentRange.bytes(
+    start: u64,
+    end: u64,
+    complete_length: Option<u64>,
+) -> ContentRange fails { RangeError } {
+    if start > end {
+        fail .InvalidContentRange(.Reversed)
+    }
+    if complete_length is .Some(total) {
+        if total == 0u64 || end >= total {
+            fail .InvalidContentRange(.OutOfBounds)
+        }
+    }
+    ContentRange.Bytes { start: start, end: end, complete_length: complete_length }
+}
+
+/// Construct a [[ContentRange.Unsatisfied]] (`bytes */<complete_length>`).
+@inline(always)
+pub fn ContentRange.unsatisfied(complete_length: u64) -> ContentRange {
+    ContentRange.Unsatisfied { complete_length: complete_length }
+}
+
+/// Return the selected byte length (`end - start + 1`) for a satisfied range,
+/// or `.None` for [[ContentRange.Unsatisfied]].
+@inline(always)
+pub fn ContentRange.range_len(cr: ContentRange) -> Option<u64> {
+    match cr {
+        .Bytes { start, end, .. } => .Some(ValidRange.new(start, end).len()),
+        .Unsatisfied { .. } => .None,
+    }
+}
+
+/// Return the complete representation length when known.
+@inline(always)
+pub fn ContentRange.complete_length(cr: ContentRange) -> Option<u64> {
+    match cr {
+        .Bytes { complete_length, .. } => complete_length,
+        .Unsatisfied { complete_length } => .Some(complete_length),
+    }
+}
+
+/// Parse a strict non-overflowing unsigned decimal `u64` from `bytes[start..end]`.
+priv fn parse_cr_u64(bytes: [u8], start: u64, end: u64) -> u64 fails { RangeError } {
+    if start >= end {
+        fail .InvalidContentRange(.InvalidNumber)
+    }
+    let val: u64 = 0u64
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            fail .InvalidContentRange(.InvalidNumber)
+        }
+        let d: u64 = (b - 0x30u8).to_u64()
+        if val > U64_MAX_DIV_10 || (val == U64_MAX_DIV_10 && d > U64_MAX_MOD_10) {
+            fail .InvalidContentRange(.InvalidNumber)
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    val
+}
+
+/// Check case-insensitive ASCII `"bytes "` prefix at `bytes[0..6]` (RFC 9110 §14.4).
+@inline(always)
+priv fn has_bytes_sp_prefix(bytes: [u8]) -> bool {
+    if bytes.len() < 6u64 {
+        return false
+    }
+    ((bytes[0u64] | 0x20u8) == 0x62u8)
+        && ((bytes[1u64] | 0x20u8) == 0x79u8)
+        && ((bytes[2u64] | 0x20u8) == 0x74u8)
+        && ((bytes[3u64] | 0x20u8) == 0x65u8)
+        && ((bytes[4u64] | 0x20u8) == 0x73u8)
+        && (bytes[5u64] == 0x20u8)
+}
+
+/// Parse an RFC 9110 §14.4 `Content-Range` header value with **0 heap allocations**.
+///
+/// Accepts:
+/// - `"bytes 0-499/1234"` -> `ContentRange.Bytes { start: 0, end: 499, complete_length: .Some(1234) }`
+/// - `"bytes 0-499/*"` -> `ContentRange.Bytes { start: 0, end: 499, complete_length: .None }`
+/// - `"bytes */1234"` -> `ContentRange.Unsatisfied { complete_length: 1234 }`
+///
+/// Enforces `start <= end`, `end < complete_length`, no trailing garbage, and
+/// rejects `"bytes */*"` per RFC 9110 §14.4.
+pub fn parse_content_range(bytes: [u8]) -> ContentRange fails { RangeError } {
+    if !has_bytes_sp_prefix(bytes) {
+        fail .InvalidContentRange(.DoesNotStartWithUnit)
+    }
+    let n: u64 = bytes.len()
+    if n <= 6u64 {
+        fail .InvalidContentRange(.InvalidRange)
+    }
+
+    // Locate '/' delimiter
+    let slash: u64 = 6u64
+    while slash < n && bytes[slash] != 0x2Fu8 {
+        slash += 1u64
+    }
+    if slash == n || slash == 6u64 || slash + 1u64 >= n {
+        fail .InvalidContentRange(.InvalidRange)
+    }
+
+    // Check unsatisfied form: "bytes */<complete-length>"
+    if slash == 7u64 && bytes[6u64] == 0x2Au8 {
+        if slash + 2u64 == n && bytes[slash + 1u64] == 0x2Au8 {
+            fail .InvalidContentRange(.UnsatisfiedUnknownLength)
+        }
+        let total: u64 = parse_cr_u64(bytes, slash + 1u64, n)?
+        return ContentRange.Unsatisfied { complete_length: total }
+    }
+
+    // Satisfied form: "bytes <first>-<last>/<total | *>"
+    let dash: u64 = 6u64
+    while dash < slash && bytes[dash] != 0x2Du8 {
+        dash += 1u64
+    }
+    if dash == slash || dash == 6u64 || dash + 1u64 >= slash {
+        fail .InvalidContentRange(.InvalidRange)
+    }
+    let first: u64 = parse_cr_u64(bytes, 6u64, dash)?
+    let last: u64 = parse_cr_u64(bytes, dash + 1u64, slash)?
+    if first > last {
+        fail .InvalidContentRange(.Reversed)
+    }
+
+    let after_slash: u64 = slash + 1u64
+    if after_slash + 1u64 == n && bytes[after_slash] == 0x2Au8 {
+        return ContentRange.Bytes { start: first, end: last, complete_length: .None }
+    }
+    let total: u64 = parse_cr_u64(bytes, after_slash, n)?
+    if total == 0u64 || last >= total {
+        fail .InvalidContentRange(.OutOfBounds)
+    }
+    ContentRange.Bytes { start: first, end: last, complete_length: .Some(total) }
+}
+
+// ---------------------------------------------------------------------------
+// RFC 9110 §14.3 `Accept-Ranges` Codec
+// ---------------------------------------------------------------------------
+
+/// Parsed RFC 9110 §14.3 `Accept-Ranges` header value.
+@derive(Copy, Eq, Show)
+pub enum AcceptRanges {
+    /// Server accepts `bytes` range requests (`Accept-Ranges: bytes`).
+    Bytes
+    /// Server explicitly advertises no range support (`Accept-Ranges: none`).
+    None
+    /// Server advertises one or more valid non-byte extension range units (e.g. `items`).
+    Other
+}
+
+/// Return `true` if `b` is an RFC 9110 §5.6.2 HTTP `tchar`.
+@inline
+priv fn is_tchar(b: u8) -> bool {
+    if (b >= 0x30u8 && b <= 0x39u8)
+        || (b >= 0x41u8 && b <= 0x5Au8)
+        || (b >= 0x61u8 && b <= 0x7Au8)
+    {
+        return true
+    }
+    b == 0x21u8
+        || b == 0x23u8
+        || b == 0x24u8
+        || b == 0x25u8
+        || b == 0x26u8
+        || b == 0x27u8
+        || b == 0x2Au8
+        || b == 0x2Bu8
+        || b == 0x2Du8
+        || b == 0x2Eu8
+        || b == 0x5Eu8
+        || b == 0x5Fu8
+        || b == 0x60u8
+        || b == 0x7Cu8
+        || b == 0x7Eu8
+}
+
+@inline
+priv fn eq_ascii_bytes_token(bytes: [u8], s: u64, e: u64) -> bool {
+    if e - s != 5u64 {
+        return false
+    }
+    ((bytes[s] | 0x20u8) == 0x62u8)
+        && ((bytes[s + 1u64] | 0x20u8) == 0x79u8)
+        && ((bytes[s + 2u64] | 0x20u8) == 0x74u8)
+        && ((bytes[s + 3u64] | 0x20u8) == 0x65u8)
+        && ((bytes[s + 4u64] | 0x20u8) == 0x73u8)
+}
+
+@inline
+priv fn eq_ascii_none_token(bytes: [u8], s: u64, e: u64) -> bool {
+    if e - s != 4u64 {
+        return false
+    }
+    ((bytes[s] | 0x20u8) == 0x6Eu8)
+        && ((bytes[s + 1u64] | 0x20u8) == 0x6Fu8)
+        && ((bytes[s + 2u64] | 0x20u8) == 0x6Eu8)
+        && ((bytes[s + 3u64] | 0x20u8) == 0x65u8)
+}
+
+/// Parse an RFC 9110 §14.3 `Accept-Ranges` header value (`1#range-unit / "none"`)
+/// with **0 heap allocations**.
+pub fn parse_accept_ranges(bytes: [u8]) -> AcceptRanges fails { RangeError } {
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    let seen_bytes: bool = false
+    let seen_none: bool = false
+    let token_count: u64 = 0u64
+    let done_split: bool = false
+
+    while !done_split {
+        let seg_start: u64 = pos
+        let seg_end: u64 = pos
+        while seg_end < n && bytes[seg_end] != 0x2Cu8 {
+            seg_end += 1u64
+        }
+        if seg_end < n {
+            pos = seg_end + 1u64
+        } else {
+            done_split = true
+        }
+
+        let t_start: u64 = seg_start
+        let t_end: u64 = seg_end
+        while t_start < t_end && is_ows(bytes[t_start]) {
+            t_start += 1u64
+        }
+        while t_end > t_start && is_ows(bytes[t_end - 1u64]) {
+            t_end -= 1u64
+        }
+        if t_start == t_end {
+            continue
+        }
+        let i: u64 = t_start
+        while i < t_end {
+            if !is_tchar(bytes[i]) {
+                fail .Invalid(.Unparseable)
+            }
+            i += 1u64
+        }
+        token_count += 1u64
+        if eq_ascii_bytes_token(bytes, t_start, t_end) {
+            seen_bytes = true
+        } else if eq_ascii_none_token(bytes, t_start, t_end) {
+            seen_none = true
+        }
+    }
+
+    if token_count == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    if seen_none {
+        if token_count > 1u64 {
+            fail .Invalid(.Unparseable)
+        }
+        return .None
+    }
+    if seen_bytes {
+        .Bytes
+    } else {
+        .Other
+    }
+}

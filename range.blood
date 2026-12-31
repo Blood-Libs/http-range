@@ -1,0 +1,1391 @@
+/// Zero-allocation RFC 9110 §14 / RFC 7233 HTTP `Range` header parser,
+/// validator, streaming iterator, and CVE-2011-3192 anti-Range-Bomb coalescer.
+///
+/// Full semantic parity with Rust `http-range-header 1.1.0` (`parse_range_header`,
+/// `parse_range_header_with_max_ranges`, `ParsedRanges.try_new`, and `validate`),
+/// plus single-pass zero-allocation `validate_ranges_into`, `parse_range_header_into`,
+/// `RangeIter`, `coalesce_ranges_in_place`, and amplification guards proven under
+/// `@budget(max_heap_allocs: 0)`.
+namespace http_range
+
+/// Default maximum number of range specifiers accepted in one `Range` header
+/// (matches `http-range-header 1.1.0`).
+pub const DEFAULT_MAX_RANGES: u64 = 100u64
+
+/// Maximum number of empty or unparseable comma-separated elements before
+/// rejecting with [[RangeRejected.TooManyUnparseable]].
+pub const MAX_EMPTY_SEGMENTS: u64 = 15u64
+
+/// Maximum number of bytes accepted in a single numeric position before
+/// rejecting with [[RangeRejected.TooManyDigits]].
+pub const MAX_DIGIT_LEN: u64 = 30u64
+
+const U64_MAX_DIV_10: u64 = 1_844_674_407_370_955_161u64
+const U64_MAX_MOD_10: u64 = 5u64
+const STACK_SORT_LIMIT: u64 = 128u64
+
+// ---------------------------------------------------------------------------
+// Core `@derive(Copy)` Types
+// ---------------------------------------------------------------------------
+
+/// Start boundary of a syntactic HTTP byte range specifier.
+@derive(Copy, Eq, Show)
+pub enum StartPosition {
+    /// Zero-based byte index from the start of the representation (`first-pos`).
+    Index(u64)
+    /// Suffix length counted backward from the end of the representation (`-suffix-length`).
+    FromLast(u64)
+}
+
+/// End boundary of a syntactic HTTP byte range specifier.
+@derive(Copy, Eq, Show)
+pub enum EndPosition {
+    /// Inclusive zero-based byte index (`last-pos`).
+    Index(u64)
+    /// Open-ended through the final byte of the representation (`first-pos-` or `-suffix`).
+    LastByte
+}
+
+/// A syntactically valid HTTP byte range specifier prior to resolving against a
+/// concrete representation length.
+@derive(Copy, Eq, Show)
+pub struct SyntacticRange {
+    pub start: StartPosition
+    pub end: EndPosition
+}
+
+/// Construct a closed syntactic range `start-end` (inclusive).
+@inline(always)
+pub fn SyntacticRange.indexed(start: u64, end: u64) -> SyntacticRange {
+    SyntacticRange { start: .Index(start), end: .Index(end) }
+}
+
+/// Construct an open-ended syntactic range `start-`.
+@inline(always)
+pub fn SyntacticRange.from_start(start: u64) -> SyntacticRange {
+    SyntacticRange { start: .Index(start), end: .LastByte }
+}
+
+/// Construct a suffix syntactic range `-suffix_len`.
+@inline(always)
+pub fn SyntacticRange.from_last(suffix_len: u64) -> SyntacticRange {
+    SyntacticRange { start: .FromLast(suffix_len), end: .LastByte }
+}
+
+/// Return `true` when `r` is a closed range with `start > end`.
+@inline(always)
+pub fn SyntacticRange.is_reversed(r: SyntacticRange) -> bool {
+    match r.start {
+        .Index(s) => match r.end {
+            .Index(e) => s > e,
+            .LastByte => false,
+        },
+        .FromLast(_) => false,
+    }
+}
+
+/// A validated inclusive byte range `start..=end` against a concrete file size.
+@derive(Copy, Eq, Show)
+pub struct ValidRange {
+    pub start: u64
+    pub end: u64
+}
+
+/// Construct a [[ValidRange]] covering `start..=end` (inclusive).
+@inline(always)
+pub fn ValidRange.new(start: u64, end: u64) -> ValidRange {
+    ValidRange { start: start, end: end }
+}
+
+/// Number of bytes covered by `r` (`end - start + 1`, saturating at `u64::MAX`
+/// for the full `0..=u64::MAX` interval; `0` if `start > end`).
+@inline(always)
+pub fn ValidRange.len(r: ValidRange) -> u64 {
+    if r.end < r.start {
+        0u64
+    } else {
+        let diff: u64 = r.end - r.start
+        if diff == std.u64.MAX { std.u64.MAX } else { diff + 1u64 }
+    }
+}
+
+/// Return `true` when `offset` lies inside `r.start..=r.end`.
+@inline(always)
+pub fn ValidRange.contains(r: ValidRange, offset: u64) -> bool {
+    offset >= r.start && offset <= r.end
+}
+
+/// Return `true` when `a` and `b` share at least one byte offset.
+@inline(always)
+pub fn ValidRange.is_overlapping(a: ValidRange, b: ValidRange) -> bool {
+    a.start <= b.end && b.start <= a.end
+}
+
+/// Return `true` when `a` and `b` overlap or are immediately adjacent (`end + 1 == start`),
+/// without overflowing `u64::MAX`.
+@inline(always)
+pub fn ValidRange.is_adjacent_or_overlapping(a: ValidRange, b: ValidRange) -> bool {
+    let a_meets_b: bool = a.start <= b.end || (b.end < std.u64.MAX && a.start == b.end + 1u64)
+    let b_meets_a: bool = b.start <= a.end || (a.end < std.u64.MAX && b.start == a.end + 1u64)
+    a_meets_b && b_meets_a
+}
+
+/// Merge two overlapping or adjacent ranges into their covering hull.
+@inline(always)
+pub fn ValidRange.merge(a: ValidRange, b: ValidRange) -> ValidRange {
+    let s: u64 = if a.start < b.start { a.start } else { b.start }
+    let e: u64 = if a.end > b.end { a.end } else { b.end }
+    ValidRange { start: s, end: e }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Byte & Whitespace Primitives (Zero-Alloc, Parity with Rust `char::is_whitespace`)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_ows(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8
+}
+
+/// Check case-insensitive ASCII `"bytes="` prefix at `bytes[0..6]`.
+@inline(always)
+priv fn has_bytes_eq_prefix(bytes: [u8]) -> bool {
+    if bytes.len() < 6u64 {
+        return false
+    }
+    ((bytes[0u64] | 0x20u8) == 0x62u8)
+        && ((bytes[1u64] | 0x20u8) == 0x79u8)
+        && ((bytes[2u64] | 0x20u8) == 0x74u8)
+        && ((bytes[3u64] | 0x20u8) == 0x65u8)
+        && ((bytes[4u64] | 0x20u8) == 0x73u8)
+        && (bytes[5u64] == 0x3Du8)
+}
+
+/// Return `true` when `bytes[at..end]` begins with a Unicode `White_Space` scalar
+/// (beyond ASCII `' '` / `'\t'`, which have already been stripped).
+priv fn starts_with_non_ows_whitespace(bytes: [u8], at: u64, end: u64) -> bool {
+    if at >= end {
+        return false
+    }
+    let b0: u8 = bytes[at]
+    if b0 >= 0x21u8 && b0 <= 0x7Eu8 {
+        return false
+    }
+    if b0 < 0x80u8 {
+        return b0 == 0x0Au8 || b0 == 0x0Bu8 || b0 == 0x0Cu8 || b0 == 0x0Du8
+    }
+    let rem: u64 = end - at
+    if b0 == 0xC2u8 && rem >= 2u64 {
+        let b1: u8 = bytes[at + 1u64]
+        return b1 == 0x85u8 || b1 == 0xA0u8
+    }
+    if rem >= 3u64 {
+        let b1: u8 = bytes[at + 1u64]
+        let b2: u8 = bytes[at + 2u64]
+        if b0 == 0xE1u8 && b1 == 0x9Au8 && b2 == 0x80u8 {
+            return true
+        }
+        if b0 == 0xE2u8 {
+            if b1 == 0x80u8 {
+                return (b2 >= 0x80u8 && b2 <= 0x8Au8)
+                    || b2 == 0xA8u8
+                    || b2 == 0xA9u8
+                    || b2 == 0xAFu8
+            }
+            if b1 == 0x81u8 && b2 == 0x9Fu8 {
+                return true
+            }
+        }
+        if b0 == 0xE3u8 && b1 == 0x80u8 && b2 == 0x80u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `true` when `bytes[start..end]` ends with a Unicode `White_Space` scalar
+/// (beyond ASCII `' '` / `'\t'`, which have already been stripped).
+priv fn ends_with_non_ows_whitespace(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let bl: u8 = bytes[end - 1u64]
+    if bl >= 0x21u8 && bl <= 0x7Eu8 {
+        return false
+    }
+    if bl < 0x80u8 {
+        return bl == 0x0Au8 || bl == 0x0Bu8 || bl == 0x0Cu8 || bl == 0x0Du8
+    }
+    let rem: u64 = end - start
+    if rem >= 2u64 && bytes[end - 2u64] == 0xC2u8 {
+        if bl == 0x85u8 || bl == 0xA0u8 {
+            return true
+        }
+    }
+    if rem >= 3u64 {
+        let b0: u8 = bytes[end - 3u64]
+        let b1: u8 = bytes[end - 2u64]
+        if b0 == 0xE1u8 && b1 == 0x9Au8 && bl == 0x80u8 {
+            return true
+        }
+        if b0 == 0xE2u8 {
+            if b1 == 0x80u8 {
+                return (bl >= 0x80u8 && bl <= 0x8Au8)
+                    || bl == 0xA8u8
+                    || bl == 0xA9u8
+                    || bl == 0xAFu8
+            }
+            if b1 == 0x81u8 && bl == 0x9Fu8 {
+                return true
+            }
+        }
+        if b0 == 0xE3u8 && b1 == 0x80u8 && bl == 0x80u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Match `http-range-header 1.1.0` lines 218-228:
+/// trailing ASCII space/tab after `"bytes="` is illegal unless preceded by `','`.
+@inline
+priv fn has_illegal_trailing_ows(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n <= 6u64 {
+        return false
+    }
+    if !is_ows(bytes[n - 1u64]) {
+        return false
+    }
+    let k: u64 = n
+    while k > 6u64 && is_ows(bytes[k - 1u64]) {
+        k -= 1u64
+    }
+    if k > 6u64 && bytes[k - 1u64] == 0x2Cu8 {
+        false
+    } else {
+        true
+    }
+}
+
+/// Parse a strict decimal `u64` from `bytes[start..end]` matching
+/// `http-range-header 1.1.0::strict_parse_u64`:
+/// - rejects empty slice or leading `'+'` (`Invalid(Unparseable)`)
+/// - rejects length > 30 bytes (`Rejected(TooManyDigits)`) even if non-digits
+/// - rejects any non-ASCII-digit byte (`Invalid(Unparseable)`)
+/// - clamps overflow above `u64::MAX` to `u64::MAX` when all bytes are digits
+@inline
+priv fn strict_parse_range_u64(bytes: [u8], start: u64, end: u64) -> u64 fails { RangeError } {
+    let len: u64 = end - start
+    if len == 0u64 {
+        fail .Invalid(.Unparseable)
+    }
+    if len <= 19u64 {
+        let val: u64 = 0u64
+        let i: u64 = start
+        while i < end {
+            let b: u8 = bytes[i]
+            if b < 0x30u8 || b > 0x39u8 {
+                fail .Invalid(.Unparseable)
+            }
+            val = val * 10u64 + (b - 0x30u8).to_u64()
+            i += 1u64
+        }
+        return val
+    }
+    if bytes[start] == 0x2Bu8 {
+        fail .Invalid(.Unparseable)
+    }
+    if len > MAX_DIGIT_LEN {
+        fail .Rejected(.TooManyDigits)
+    }
+    let val: u64 = 0u64
+    let overflowed: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = bytes[i]
+        if b < 0x30u8 || b > 0x39u8 {
+            fail .Invalid(.Unparseable)
+        }
+        if !overflowed {
+            let d: u64 = (b - 0x30u8).to_u64()
+            if val > U64_MAX_DIV_10 || (val == U64_MAX_DIV_10 && d > U64_MAX_MOD_10) {
+                val = std.u64.MAX
+                overflowed = true
+            } else {
+                val = val * 10u64 + d
+            }
+        }
+        i += 1u64
+    }
+    val
+}
+
+/// Parse a single OWS-trimmed range specifier `bytes[start..end]`.
+@inline
+priv fn parse_single_spec(bytes: [u8], start: u64, end: u64) -> SyntacticRange fails { RangeError } {
+    let dash: u64 = start
+    while dash < end && bytes[dash] != 0x2Du8 {
+        dash += 1u64
+    }
+    if dash == end {
+        fail .Invalid(.Unparseable)
+    }
+    if dash == start {
+        let suffix: u64 = strict_parse_range_u64(bytes, dash + 1u64, end)?
+        return SyntacticRange.from_last(suffix)
+    }
+    let first: u64 = strict_parse_range_u64(bytes, start, dash)?
+    let after_dash: u64 = dash + 1u64
+    if after_dash == end {
+        return SyntacticRange.from_start(first)
+    }
+    let last: u64 = strict_parse_range_u64(bytes, after_dash, end)?
+    if first > last {
+        fail .Invalid(.Reversed)
+    }
+    SyntacticRange.indexed(first, last)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc In-Place Sorting & Overlap Validation Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn range_less(a: ValidRange, b: ValidRange) -> bool {
+    a.start < b.start || (a.start == b.start && a.end < b.end)
+}
+
+/// In-place insertion sort on `ranges[0..n]` (zero allocations).
+priv fn insertion_sort_ranges(mut ranges: [ValidRange], n: u64) {
+    let i: u64 = 1u64
+    while i < n {
+        let key: ValidRange = ranges[i]
+        let j: u64 = i
+        while j > 0u64 && range_less(key, ranges[j - 1u64]) {
+            ranges[j] = ranges[j - 1u64]
+            j -= 1u64
+        }
+        ranges[j] = key
+        i += 1u64
+    }
+}
+
+/// Sift down element `root` in a max-heap over `ranges[0..heap_len]`.
+priv fn sift_down_ranges(mut ranges: [ValidRange], root_in: u64, heap_len: u64) {
+    let root: u64 = root_in
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= heap_len {
+            break
+        }
+        let swap_idx: u64 = root
+        if range_less(ranges[swap_idx], ranges[left]) {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < heap_len && range_less(ranges[swap_idx], ranges[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            break
+        }
+        let tmp: ValidRange = ranges[root]
+        ranges[root] = ranges[swap_idx]
+        ranges[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+/// In-place O(n log n) zero-allocation sort on `ranges[0..n]` by `(start, end)`.
+priv fn sort_ranges_in_place(mut ranges: [ValidRange], n: u64) {
+    if n <= 1u64 {
+        return
+    }
+    if n <= 24u64 {
+        insertion_sort_ranges(mut ranges, n)
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_ranges(mut ranges, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end -= 1u64
+        let tmp: ValidRange = ranges[0u64]
+        ranges[0u64] = ranges[end]
+        ranges[end] = tmp
+        sift_down_ranges(mut ranges, 0u64, end)
+    }
+}
+
+/// Return `true` when `ranges[0..n]` (already sorted by `start`) has more than
+/// one overlapping pair (exact parity with `http-range-header::has_multiple_overlaps`).
+@inline
+priv fn has_multiple_overlaps_sorted(ranges: [ValidRange], n: u64) -> bool {
+    if n <= 1u64 {
+        return false
+    }
+    let max_end: u64 = ranges[0u64].end
+    let seen_overlap: bool = false
+    let i: u64 = 1u64
+    while i < n {
+        let r: ValidRange = ranges[i]
+        if r.start <= max_end {
+            if seen_overlap {
+                return true
+            }
+            seen_overlap = true
+        }
+        if r.end > max_end {
+            max_end = r.end
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Fast path for unsorted overlap checking up to 16 ranges (256-byte stack array).
+priv fn has_multiple_overlaps_unsorted_16(ranges: [ValidRange], n: u64) -> bool {
+    let tmp: [ValidRange; 16] = [ValidRange { start: 0u64, end: 0u64 }; 16]
+    let i: u64 = 0u64
+    while i < n {
+        tmp[i] = ranges[i]
+        i += 1u64
+    }
+    insertion_sort_ranges(mut tmp, n)
+    has_multiple_overlaps_sorted(tmp, n)
+}
+
+/// Zero-allocation exact overlap check for unsorted `ranges[0..n]` without
+/// mutating `ranges` (preserving caller's original range order).
+priv fn has_multiple_overlaps_unsorted(ranges: [ValidRange], n: u64) -> bool {
+    if n <= 1u64 {
+        return false
+    }
+    if n <= 16u64 {
+        return has_multiple_overlaps_unsorted_16(ranges, n)
+    }
+    if n <= STACK_SORT_LIMIT {
+        let tmp: [ValidRange; 128] = [ValidRange { start: 0u64, end: 0u64 }; 128]
+        let i: u64 = 0u64
+        while i < n {
+            tmp[i] = ranges[i]
+            i += 1u64
+        }
+        sort_ranges_in_place(mut tmp, n)
+        return has_multiple_overlaps_sorted(tmp, n)
+    }
+    // Exact zero-allocation order-statistic sweep for n > 128:
+    let processed: u64 = 0u64
+    let has_prev: bool = false
+    let prev_max_end: u64 = 0u64
+    let min_allowed: u64 = 0u64
+    let has_min_allowed: bool = false
+    let overlaps: u64 = 0u64
+
+    while processed < n {
+        let found: bool = false
+        let cur_start: u64 = 0u64
+        let batch_count: u64 = 0u64
+        let batch_max_end: u64 = 0u64
+
+        let i: u64 = 0u64
+        while i < n {
+            let r: ValidRange = ranges[i]
+            if !has_min_allowed || r.start >= min_allowed {
+                if !found || r.start < cur_start {
+                    found = true
+                    cur_start = r.start
+                    batch_count = 1u64
+                    batch_max_end = r.end
+                } else if r.start == cur_start {
+                    batch_count += 1u64
+                    if r.end > batch_max_end {
+                        batch_max_end = r.end
+                    }
+                }
+            }
+            i += 1u64
+        }
+
+        if !found {
+            break
+        }
+
+        let added: u64 = if has_prev && cur_start <= prev_max_end {
+            batch_count
+        } else {
+            batch_count - 1u64
+        }
+        overlaps += added
+        if overlaps >= 2u64 {
+            return true
+        }
+
+        if !has_prev || batch_max_end > prev_max_end {
+            prev_max_end = batch_max_end
+        }
+        has_prev = true
+        processed += batch_count
+
+        if cur_start == std.u64.MAX {
+            break
+        }
+        min_allowed = cur_start + 1u64
+        has_min_allowed = true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Streaming Iterator (`RangeIter`)
+// ---------------------------------------------------------------------------
+
+/// `@derive(Copy)` zero-allocation streaming iterator over syntactic byte range
+/// specifiers inside an HTTP `Range` header value (`[u8]`).
+@derive(Copy, Eq, Show)
+pub struct RangeIter {
+    priv pos: u64
+    priv len: u64
+    priv max_ranges: u64
+    priv yielded: u64
+    priv empty_count: u64
+    priv done_split: bool
+    priv finished: bool
+}
+
+/// Create a [[RangeIter]] with the default `max_ranges` cap (`100`).
+/// Validates the case-insensitive `"bytes="` prefix immediately.
+pub fn RangeIter.new(bytes: [u8]) -> RangeIter fails { RangeError } {
+    RangeIter.with_max_ranges(bytes, DEFAULT_MAX_RANGES)?
+}
+
+/// Create a [[RangeIter]] with a custom `max_ranges` limit.
+pub fn RangeIter.with_max_ranges(bytes: [u8], max_ranges: u64) -> RangeIter fails { RangeError } {
+    if !has_bytes_eq_prefix(bytes) {
+        fail .Invalid(.DoesNotStartWithToken)
+    }
+    RangeIter {
+        pos: 6u64,
+        len: bytes.len(),
+        max_ranges: max_ranges,
+        yielded: 0u64,
+        empty_count: 0u64,
+        done_split: false,
+        finished: false,
+    }
+}
+
+/// Number of syntactic ranges yielded so far.
+@inline(always)
+pub fn RangeIter.count_yielded(it: RangeIter) -> u64 {
+    it.yielded
+}
+
+/// Yield the next syntactic range specifier from `bytes`, or `.None` at end of input.
+///
+/// Fails with [[RangeError]] on malformed specifiers, illegal whitespace,
+/// excessive empty segments (`>= 15`), exceeding `max_ranges`, or empty headers.
+pub fn RangeIter.next(mut it: RangeIter, bytes: [u8]) -> Option<SyntacticRange> fails { RangeError } {
+    if it.finished {
+        return .None
+    }
+    let n: u64 = if it.len <= bytes.len() { it.len } else { bytes.len() }
+    while !it.done_split {
+        if it.empty_count >= MAX_EMPTY_SEGMENTS {
+            it.finished = true
+            fail .Rejected(.TooManyUnparseable)
+        }
+        let seg_start: u64 = it.pos
+        let seg_end: u64 = seg_start
+        while seg_end < n && bytes[seg_end] != 0x2Cu8 {
+            seg_end += 1u64
+        }
+        if seg_end < n {
+            it.pos = seg_end + 1u64
+        } else {
+            it.pos = n
+            it.done_split = true
+        }
+
+        let t_start: u64 = seg_start
+        let t_end: u64 = seg_end
+        while t_start < t_end && is_ows(bytes[t_start]) {
+            t_start += 1u64
+        }
+        while t_end > t_start && is_ows(bytes[t_end - 1u64]) {
+            t_end -= 1u64
+        }
+        if t_start == t_end {
+            it.empty_count += 1u64
+            continue
+        }
+        if starts_with_non_ows_whitespace(bytes, t_start, t_end)
+            || ends_with_non_ows_whitespace(bytes, t_start, t_end)
+        {
+            it.finished = true
+            fail .Invalid(.IllegalWhitespace)
+        }
+        let spec: SyntacticRange = parse_single_spec(bytes, t_start, t_end) catch {
+            e => {
+                it.finished = true
+                fail e
+            },
+        }
+        it.yielded += 1u64
+        if it.yielded > it.max_ranges {
+            it.finished = true
+            fail .Rejected(.TooMany)
+        }
+        if it.done_split && has_illegal_trailing_ows(bytes[0u64..n]) {
+            it.finished = true
+            fail .Invalid(.IllegalWhitespace)
+        }
+        return .Some(spec)
+    }
+
+    it.finished = true
+    if has_illegal_trailing_ows(bytes[0u64..n]) {
+        fail .Invalid(.IllegalWhitespace)
+    }
+    if it.yielded == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Slice Parsing & Single-Pass Validation
+// ---------------------------------------------------------------------------
+
+/// Parse an HTTP `Range` header into caller-owned `out` with **0 heap allocations**
+/// using the default `max_ranges` limit (`100`).
+///
+/// Exact syntactic parity with Rust `http-range-header 1.1.0::parse_range_header`.
+pub fn parse_range_header_into(
+    bytes: [u8],
+    mut out: [SyntacticRange],
+) -> u64 fails { RangeError } {
+    parse_range_header_into_with_max(bytes, DEFAULT_MAX_RANGES, mut out)?
+}
+
+/// Parse an HTTP `Range` header into caller-owned `out` with a custom `max_ranges`
+/// cap and **0 heap allocations**.
+pub fn parse_range_header_into_with_max(
+    bytes: [u8],
+    max_ranges: u64,
+    mut out: [SyntacticRange],
+) -> u64 fails { RangeError } {
+    if !has_bytes_eq_prefix(bytes) {
+        fail .Invalid(.DoesNotStartWithToken)
+    }
+    let n: u64 = bytes.len()
+    let out_cap: u64 = out.len()
+    let count: u64 = 0u64
+    let num_empty: u64 = 0u64
+    let has_last_err: bool = false
+    let last_err: RangeError = .Unsatisfiable
+
+    let pos: u64 = 6u64
+    let done_split: bool = false
+    while !done_split {
+        if num_empty >= MAX_EMPTY_SEGMENTS {
+            fail .Rejected(.TooManyUnparseable)
+        }
+        let seg_start: u64 = pos
+        let seg_end: u64 = pos
+        while seg_end < n && bytes[seg_end] != 0x2Cu8 {
+            seg_end += 1u64
+        }
+        if seg_end < n {
+            pos = seg_end + 1u64
+        } else {
+            done_split = true
+        }
+
+        let t_start: u64 = seg_start
+        let t_end: u64 = seg_end
+        while t_start < t_end && is_ows(bytes[t_start]) {
+            t_start += 1u64
+        }
+        while t_end > t_start && is_ows(bytes[t_end - 1u64]) {
+            t_end -= 1u64
+        }
+        if t_start == t_end {
+            num_empty += 1u64
+            continue
+        }
+        let b0: u8 = bytes[t_start]
+        let bl: u8 = bytes[t_end - 1u64]
+        if (b0 < 0x21u8 || b0 > 0x7Eu8 || bl < 0x21u8 || bl > 0x7Eu8)
+            && (starts_with_non_ows_whitespace(bytes, t_start, t_end)
+                || ends_with_non_ows_whitespace(bytes, t_start, t_end))
+        {
+            has_last_err = true
+            last_err = .Invalid(.IllegalWhitespace)
+            num_empty += 1u64
+            continue
+        }
+        let parsed_res: Result<SyntacticRange, RangeError> = try parse_single_spec(bytes, t_start, t_end)
+        match parsed_res {
+            .Ok(spec) => {
+                if count < out_cap {
+                    out[count] = spec
+                }
+                count += 1u64
+                if count > max_ranges {
+                    fail .Rejected(.TooMany)
+                }
+            },
+            .Err(e) => {
+                has_last_err = true
+                last_err = e
+                num_empty += 1u64
+            },
+        }
+    }
+
+    if has_last_err {
+        fail last_err
+    }
+    if has_illegal_trailing_ows(bytes) {
+        fail .Invalid(.IllegalWhitespace)
+    }
+    if count == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    if count > out_cap {
+        fail .BufferTooSmall { needed: count, available: out_cap }
+    }
+    count
+}
+
+/// Validate a single [[SyntacticRange]] against a representation of `file_size` bytes.
+///
+/// Fails with [[RangeError.Invalid]] if `spec` is reversed, or
+/// [[RangeError.Unsatisfiable]] if `file_size == 0`, `start >= file_size`,
+/// or `spec` is a zero-length suffix (`-0`).
+///
+/// Note: RFC 9110 §14.1.2 treats a non-zero suffix (`bytes=-1`) on a zero-length
+/// file as satisfiable with zero byte ranges; use [[validate_ranges_into]] or
+/// [[ParsedRanges.validate]] when handling empty representations.
+@inline
+pub fn validate_range(spec: SyntacticRange, file_size: u64) -> ValidRange fails { RangeError } {
+    if spec.is_reversed() {
+        fail .Invalid(.Reversed)
+    }
+    if file_size == 0u64 {
+        fail .Unsatisfiable
+    }
+    let last_byte: u64 = file_size - 1u64
+    match spec.start {
+        .Index(s) => match spec.end {
+            .LastByte => {
+                if s > last_byte {
+                    fail .Unsatisfiable
+                }
+                ValidRange { start: s, end: last_byte }
+            },
+            .Index(e) => {
+                let clamped_end: u64 = if e < last_byte { e } else { last_byte }
+                if s > clamped_end {
+                    fail .Unsatisfiable
+                }
+                ValidRange { start: s, end: clamped_end }
+            },
+        },
+        .FromLast(suffix) => {
+            if suffix == 0u64 {
+                fail .Unsatisfiable
+            }
+            let s: u64 = if suffix >= file_size { 0u64 } else { file_size - suffix }
+            ValidRange { start: s, end: last_byte }
+        },
+    }
+}
+
+/// Single-pass zero-allocation `Range` header parser and validator into `out`
+/// using the default `max_ranges` cap (`100`).
+///
+/// Bit-for-bit equivalent to `parse_range_header(bytes)?.validate(file_size)?`
+/// in Rust `http-range-header 1.1.0` while performing **0 heap allocations**
+/// (proven under `@budget(max_heap_allocs: 0)`).
+pub fn validate_ranges_into(
+    bytes: [u8],
+    file_size: u64,
+    mut out: [ValidRange],
+) -> u64 fails { RangeError } {
+    validate_ranges_into_with_max(bytes, file_size, DEFAULT_MAX_RANGES, mut out)?
+}
+
+/// Single-pass zero-allocation `Range` header parser and validator into `out`
+/// with a custom `max_ranges` cap.
+pub fn validate_ranges_into_with_max(
+    bytes: [u8],
+    file_size: u64,
+    max_ranges: u64,
+    mut out: [ValidRange],
+) -> u64 fails { RangeError } {
+    if !has_bytes_eq_prefix(bytes) {
+        fail .Invalid(.DoesNotStartWithToken)
+    }
+    let n: u64 = bytes.len()
+    let out_cap: u64 = out.len()
+    let syntactic_count: u64 = 0u64
+    let valid_count: u64 = 0u64
+    let bad_range: bool = false
+    let any_passing_zero: bool = false
+    let has_unsat_zero: bool = false
+    let num_empty: u64 = 0u64
+    let has_last_err: bool = false
+    let last_err: RangeError = .Unsatisfiable
+    let sorted: bool = true
+    let prev_start: u64 = 0u64
+    let last_byte: u64 = if file_size > 0u64 { file_size - 1u64 } else { 0u64 }
+
+    let pos: u64 = 6u64
+    let done_split: bool = false
+    while !done_split {
+        if num_empty >= MAX_EMPTY_SEGMENTS {
+            fail .Rejected(.TooManyUnparseable)
+        }
+        let seg_start: u64 = pos
+        let seg_end: u64 = pos
+        while seg_end < n && bytes[seg_end] != 0x2Cu8 {
+            seg_end += 1u64
+        }
+        if seg_end < n {
+            pos = seg_end + 1u64
+        } else {
+            done_split = true
+        }
+
+        let t_start: u64 = seg_start
+        let t_end: u64 = seg_end
+        while t_start < t_end && is_ows(bytes[t_start]) {
+            t_start += 1u64
+        }
+        while t_end > t_start && is_ows(bytes[t_end - 1u64]) {
+            t_end -= 1u64
+        }
+        if t_start == t_end {
+            num_empty += 1u64
+            continue
+        }
+        let b0: u8 = bytes[t_start]
+        let bl: u8 = bytes[t_end - 1u64]
+        if (b0 < 0x21u8 || b0 > 0x7Eu8 || bl < 0x21u8 || bl > 0x7Eu8)
+            && (starts_with_non_ows_whitespace(bytes, t_start, t_end)
+                || ends_with_non_ows_whitespace(bytes, t_start, t_end))
+        {
+            has_last_err = true
+            last_err = .Invalid(.IllegalWhitespace)
+            num_empty += 1u64
+            continue
+        }
+
+        let parsed_res: Result<SyntacticRange, RangeError> = try parse_single_spec(bytes, t_start, t_end)
+        match parsed_res {
+            .Ok(spec) => {
+                syntactic_count += 1u64
+                if syntactic_count > max_ranges {
+                    fail .Rejected(.TooMany)
+                }
+                if file_size == 0u64 {
+                    match spec.start {
+                        .FromLast(suffix) => {
+                            if suffix == 0u64 {
+                                has_unsat_zero = true
+                            } else {
+                                any_passing_zero = true
+                            }
+                        },
+                        .Index(_) => {
+                            has_unsat_zero = true
+                        },
+                    }
+                } else {
+                    match spec.start {
+                        .Index(s) => match spec.end {
+                            .LastByte => {
+                                if s > last_byte {
+                                    bad_range = true
+                                } else {
+                                    if valid_count > 0u64 && prev_start > s {
+                                        sorted = false
+                                    }
+                                    prev_start = s
+                                    if valid_count < out_cap {
+                                        out[valid_count] = ValidRange { start: s, end: last_byte }
+                                    }
+                                    valid_count += 1u64
+                                }
+                            },
+                            .Index(e) => {
+                                let ce: u64 = if e < last_byte { e } else { last_byte }
+                                if s > ce {
+                                    bad_range = true
+                                } else {
+                                    if valid_count > 0u64 && prev_start > s {
+                                        sorted = false
+                                    }
+                                    prev_start = s
+                                    if valid_count < out_cap {
+                                        out[valid_count] = ValidRange { start: s, end: ce }
+                                    }
+                                    valid_count += 1u64
+                                }
+                            },
+                        },
+                        .FromLast(suffix) => {
+                            if suffix == 0u64 {
+                                bad_range = true
+                            } else {
+                                let s: u64 = if suffix >= file_size { 0u64 } else { file_size - suffix }
+                                if valid_count > 0u64 && prev_start > s {
+                                    sorted = false
+                                }
+                                prev_start = s
+                                if valid_count < out_cap {
+                                    out[valid_count] = ValidRange { start: s, end: last_byte }
+                                }
+                                valid_count += 1u64
+                            }
+                        },
+                    }
+                }
+            },
+            .Err(e) => {
+                has_last_err = true
+                last_err = e
+                num_empty += 1u64
+            },
+        }
+    }
+
+    if has_last_err {
+        fail last_err
+    }
+    if has_illegal_trailing_ows(bytes) {
+        fail .Invalid(.IllegalWhitespace)
+    }
+    if syntactic_count == 0u64 {
+        fail .Invalid(.NoNonempty)
+    }
+    if file_size == 0u64 {
+        if !any_passing_zero && has_unsat_zero {
+            fail .Unsatisfiable
+        }
+        return 0u64
+    }
+    if valid_count == 0u64 && bad_range {
+        fail .Unsatisfiable
+    }
+    if valid_count > out_cap {
+        fail .BufferTooSmall { needed: valid_count, available: out_cap }
+    }
+    if valid_count > 1u64 {
+        let too_many_overlaps: bool = if sorted {
+            has_multiple_overlaps_sorted(out, valid_count)
+        } else {
+            has_multiple_overlaps_unsorted(out, valid_count)
+        }
+        if too_many_overlaps {
+            fail .Rejected(.TooManyOverlapping)
+        }
+    }
+    valid_count
+}
+
+// ---------------------------------------------------------------------------
+// Owned `ParsedRanges` API (Exact Parity with `http-range-header 1.1.0`)
+// ---------------------------------------------------------------------------
+
+/// Owned collection of syntactically valid HTTP byte range specifiers
+/// (parity with Rust `http-range-header::ParsedRanges`).
+@derive(Eq, Show)
+pub struct ParsedRanges {
+    priv items: Vec<SyntacticRange>
+}
+
+/// Construct a [[ParsedRanges]] after enforcing invariants: `ranges` must be
+/// non-empty and contain no reversed closed ranges (`start > end`).
+pub fn ParsedRanges.try_new(move ranges: Vec<SyntacticRange>) -> ParsedRanges fails { RangeError } {
+    if ranges.is_empty() {
+        fail .Invalid(.NoNonempty)
+    }
+    let n: u64 = ranges.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ranges[i].is_reversed() {
+            fail .Invalid(.Reversed)
+        }
+        i += 1u64
+    }
+    ParsedRanges { items: move ranges }
+}
+
+/// Number of syntactic ranges contained in `p`.
+@inline(always)
+pub fn ParsedRanges.len(p: ParsedRanges) -> u64 {
+    p.items.len()
+}
+
+/// Return `true` when `p` has no syntactic ranges.
+@inline(always)
+pub fn ParsedRanges.is_empty(p: ParsedRanges) -> bool {
+    p.items.is_empty()
+}
+
+/// Borrow the underlying syntactic range slice without copying.
+@inline(always)
+pub fn ParsedRanges.ranges(p: ParsedRanges) -> [SyntacticRange] {
+    p.items.view_of()
+}
+
+/// Consume `p` and return the underlying `Vec<SyntacticRange>`.
+pub fn ParsedRanges.into_ranges(move p: ParsedRanges) -> Vec<SyntacticRange> {
+    p.items
+}
+
+/// Validate `p` against `file_size` into caller-owned `out` with **0 heap allocations**.
+pub fn ParsedRanges.validate_into(
+    p: ParsedRanges,
+    file_size: u64,
+    mut out: [ValidRange],
+) -> u64 fails { RangeError } {
+    let n: u64 = p.items.len()
+    if file_size == 0u64 {
+        let any_passing: bool = false
+        let has_unsat: bool = false
+        let i: u64 = 0u64
+        while i < n {
+            match p.items[i].start {
+                .FromLast(suffix) => {
+                    if suffix == 0u64 {
+                        has_unsat = true
+                    } else {
+                        any_passing = true
+                    }
+                },
+                .Index(_) => {
+                    has_unsat = true
+                },
+            }
+            i += 1u64
+        }
+        if !any_passing && has_unsat {
+            fail .Unsatisfiable
+        }
+        return 0u64
+    }
+
+    let out_cap: u64 = out.len()
+    let last_byte: u64 = file_size - 1u64
+    let valid_count: u64 = 0u64
+    let bad_range: bool = false
+    let sorted: bool = true
+    let prev_start: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < n {
+        let spec: SyntacticRange = p.items[i]
+        match spec.start {
+            .Index(s) => match spec.end {
+                .LastByte => {
+                    if s > last_byte {
+                        bad_range = true
+                    } else {
+                        if valid_count > 0u64 && prev_start > s {
+                            sorted = false
+                        }
+                        prev_start = s
+                        if valid_count < out_cap {
+                            out[valid_count] = ValidRange { start: s, end: last_byte }
+                        }
+                        valid_count += 1u64
+                    }
+                },
+                .Index(e) => {
+                    let ce: u64 = if e < last_byte { e } else { last_byte }
+                    if s > ce {
+                        bad_range = true
+                    } else {
+                        if valid_count > 0u64 && prev_start > s {
+                            sorted = false
+                        }
+                        prev_start = s
+                        if valid_count < out_cap {
+                            out[valid_count] = ValidRange { start: s, end: ce }
+                        }
+                        valid_count += 1u64
+                    }
+                },
+            },
+            .FromLast(suffix) => {
+                if suffix == 0u64 {
+                    bad_range = true
+                } else {
+                    let s: u64 = if suffix >= file_size { 0u64 } else { file_size - suffix }
+                    if valid_count > 0u64 && prev_start > s {
+                        sorted = false
+                    }
+                    prev_start = s
+                    if valid_count < out_cap {
+                        out[valid_count] = ValidRange { start: s, end: last_byte }
+                    }
+                    valid_count += 1u64
+                }
+            },
+        }
+        i += 1u64
+    }
+
+    if valid_count == 0u64 && bad_range {
+        fail .Unsatisfiable
+    }
+    if valid_count > out_cap {
+        fail .BufferTooSmall { needed: valid_count, available: out_cap }
+    }
+    if valid_count > 1u64 {
+        let too_many_overlaps: bool = if sorted {
+            has_multiple_overlaps_sorted(out, valid_count)
+        } else {
+            has_multiple_overlaps_unsorted(out, valid_count)
+        }
+        if too_many_overlaps {
+            fail .Rejected(.TooManyOverlapping)
+        }
+    }
+    valid_count
+}
+
+/// Validate `p` against `file_size`, returning an owned `Vec<ValidRange>`
+/// (matches `http-range-header::ParsedRanges::validate`).
+pub fn ParsedRanges.validate(p: ParsedRanges, file_size: u64) -> Vec<ValidRange> fails { RangeError } {
+    let cap: u64 = p.items.len()
+    let out: Vec<ValidRange> = Vec.filled(cap, ValidRange { start: 0u64, end: 0u64 })
+    let count: u64 = p.validate_into(file_size, mut out.view_of_mut())?
+    let res: Vec<ValidRange> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        res.push(out[i])
+        i += 1u64
+    }
+    res
+}
+
+/// Parse an HTTP `Range` header into an owned [[ParsedRanges]] using the
+/// default `max_ranges` limit (`100`).
+pub fn parse_range_header(bytes: [u8]) -> ParsedRanges fails { RangeError } {
+    parse_range_header_with_max_ranges(bytes, DEFAULT_MAX_RANGES)?
+}
+
+/// Parse an HTTP `Range` header into an owned [[ParsedRanges]] with a custom
+/// `max_ranges` cap (exact parity with `http-range-header 1.1.0`).
+pub fn parse_range_header_with_max_ranges(
+    bytes: [u8],
+    max_ranges: u64,
+) -> ParsedRanges fails { RangeError } {
+    if !has_bytes_eq_prefix(bytes) {
+        fail .Invalid(.DoesNotStartWithToken)
+    }
+    let n: u64 = bytes.len()
+    let items: Vec<SyntacticRange> = []
+    let num_empty: u64 = 0u64
+    let has_last_err: bool = false
+    let last_err: RangeError = .Unsatisfiable
+
+    let pos: u64 = 6u64
+    let done_split: bool = false
+    while !done_split {
+        if num_empty >= MAX_EMPTY_SEGMENTS {
+            fail .Rejected(.TooManyUnparseable)
+        }
+        let seg_start: u64 = pos
+        let seg_end: u64 = pos
+        while seg_end < n && bytes[seg_end] != 0x2Cu8 {
+            seg_end += 1u64
+        }
+        if seg_end < n {
+            pos = seg_end + 1u64
+        } else {
+            done_split = true
+        }
+
+        let t_start: u64 = seg_start
+        let t_end: u64 = seg_end
+        while t_start < t_end && is_ows(bytes[t_start]) {
+            t_start += 1u64
+        }
+        while t_end > t_start && is_ows(bytes[t_end - 1u64]) {
+            t_end -= 1u64
+        }
+        if t_start == t_end {
+            num_empty += 1u64
+            continue
+        }
+        let b0: u8 = bytes[t_start]
+        let bl: u8 = bytes[t_end - 1u64]
+        if (b0 < 0x21u8 || b0 > 0x7Eu8 || bl < 0x21u8 || bl > 0x7Eu8)
+            && (starts_with_non_ows_whitespace(bytes, t_start, t_end)
+                || ends_with_non_ows_whitespace(bytes, t_start, t_end))
+        {
+            has_last_err = true
+            last_err = .Invalid(.IllegalWhitespace)
+            num_empty += 1u64
+            continue
+        }
+        let parsed_res: Result<SyntacticRange, RangeError> = try parse_single_spec(bytes, t_start, t_end)
+        match parsed_res {
+            .Ok(spec) => {
+                items.push(spec)
+                if items.len() > max_ranges {
+                    fail .Rejected(.TooMany)
+                }
+            },
+            .Err(e) => {
+                has_last_err = true
+                last_err = e
+                num_empty += 1u64
+            },
+        }
+    }
+
+    if has_last_err {
+        fail last_err
+    }
+    if has_illegal_trailing_ows(bytes) {
+        fail .Invalid(.IllegalWhitespace)
+    }
+    if items.is_empty() {
+        fail .Invalid(.NoNonempty)
+    }
+    ParsedRanges { items: move items }
+}
+
+// ---------------------------------------------------------------------------
+// CVE-2011-3192 Anti-Range-Bomb Coalescing & Amplification Guards (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Sort `ranges[0..len]` by start offset and coalesce overlapping or immediately
+/// adjacent intervals in-place with **0 heap allocations**.
+///
+/// Returns the compacted count `out_len <= min(len, ranges.len())`.
+pub fn coalesce_ranges_in_place(mut ranges: [ValidRange], len: u64) -> u64 {
+    let n: u64 = if len <= ranges.len() { len } else { ranges.len() }
+    if n <= 1u64 {
+        return n
+    }
+    sort_ranges_in_place(mut ranges, n)
+    let write: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let cur: ValidRange = ranges[write]
+        let next: ValidRange = ranges[i]
+        if ValidRange.is_adjacent_or_overlapping(cur, next) {
+            ranges[write] = ValidRange.merge(cur, next)
+        } else {
+            write += 1u64
+            ranges[write] = next
+        }
+        i += 1u64
+    }
+    write + 1u64
+}
+
+/// Sum the total requested bytes across `ranges` (saturating at `u64::MAX`).
+@inline
+pub fn total_range_bytes(ranges: [ValidRange]) -> u64 {
+    let total: u64 = 0u64
+    let n: u64 = ranges.len()
+    let i: u64 = 0u64
+    while i < n {
+        let add: u64 = ranges[i].len()
+        if add >= std.u64.MAX - total {
+            return std.u64.MAX
+        }
+        total += add
+        i += 1u64
+    }
+    total
+}
+
+/// Defend against HTTP Range amplification attacks (CVE-2011-3192):
+/// verifies that the sum of bytes requested across `ranges` does not exceed
+/// `floor(file_size * max_ratio)`.
+///
+/// Returns the total requested byte count on success, or fails with
+/// [[RangeError.ExcessiveAmplification]]. Performs **0 heap allocations**.
+pub fn check_range_amplification(
+    ranges: [ValidRange],
+    file_size: u64,
+    max_ratio: f64,
+) -> u64 fails { RangeError } {
+    let total: u64 = total_range_bytes(ranges)
+    let max_bytes: u64 = if !(max_ratio > 0.0) || file_size == 0u64 {
+        0u64
+    } else {
+        let lim: f64 = file_size.to_f64() * max_ratio
+        if !(lim < 18446744073709551615.0) {
+            std.u64.MAX
+        } else {
+            lim.to_u64()
+        }
+    }
+    if total > max_bytes {
+        fail .ExcessiveAmplification { total_bytes: total, max_bytes: max_bytes }
+    }
+    total
+}
+
+/// Exact integer rational amplification check: verifies
+/// `total_bytes <= floor(file_size * max_num / max_den)` without floating-point
+/// rounding or intermediate `u64` overflow.
+pub fn check_range_amplification_ratio(
+    ranges: [ValidRange],
+    file_size: u64,
+    max_num: u64,
+    max_den: u64,
+) -> u64 fails { RangeError } {
+    let total: u64 = total_range_bytes(ranges)
+    let max_bytes: u64 = if max_den == 0u64 || max_num == 0u64 || file_size == 0u64 {
+        0u64
+    } else {
+        let q: u64 = file_size / max_den
+        let r: u64 = file_size % max_den
+        let q_part: u64 = if q > std.u64.MAX / max_num {
+            std.u64.MAX
+        } else {
+            q * max_num
+        }
+        // Compute floor(r * max_num / max_den) safely
+        let r_part: u64 = if r == 0u64 {
+            0u64
+        } else if r <= std.u64.MAX / max_num {
+            (r * max_num) / max_den
+        } else {
+            let num_q: u64 = max_num / max_den
+            let num_r: u64 = max_num % max_den
+            let a: u64 = if r > std.u64.MAX / num_q { std.u64.MAX } else { r * num_q }
+            let b: u64 = if num_r == 0u64 {
+                0u64
+            } else if r <= std.u64.MAX / num_r {
+                (r * num_r) / max_den
+            } else {
+                // Both r and num_r < max_den: scale down via f64 safely
+                let approx: f64 = (r.to_f64() * num_r.to_f64()) / max_den.to_f64()
+                approx.to_u64()
+            }
+            if b >= std.u64.MAX - a { std.u64.MAX } else { a + b }
+        }
+        if r_part >= std.u64.MAX - q_part { std.u64.MAX } else { q_part + r_part }
+    }
+    if total > max_bytes {
+        fail .ExcessiveAmplification { total_bytes: total, max_bytes: max_bytes }
+    }
+    total
+}

@@ -1,0 +1,31 @@
+/// Pure Blood zero-allocation HTTP `Range`, `Content-Range`, and `Accept-Ranges`
+/// parser, validator, anti-Range-Bomb coalescer, and canonical formatter
+/// (RFC 9110 §14 / RFC 7233), with full parity against Rust `http-range-header 1.1.0`.
+///
+/// Features:
+/// - Single-pass zero-allocation `Range` parsing & validation (`RangeIter`,
+///   `parse_range_header_into`, `validate_ranges_into`, `validate_range`) proven
+///   under `@budget(max_heap_allocs: 0)` in the Blood BIR VM.
+/// - Owned `ParsedRanges` API (`parse_range_header`,
+///   `parse_range_header_with_max_ranges`, `ParsedRanges.try_new`,
+///   `ParsedRanges.validate`) matching `http-range-header 1.1.0` edge cases
+///   bit-for-bit (case-insensitive `bytes=`, OWS/Unicode whitespace rules,
+///   30-digit limit, u64 overflow clamping, empty-file suffix handling, and
+///   at-most-one overlapping pair rejection).
+/// - Anti-Range-Bomb (CVE-2011-3192) protection: zero-allocation in-place
+///   sorting & coalescing (`coalesce_ranges_in_place`) and amplification checks
+///   (`check_range_amplification`, `check_range_amplification_ratio`).
+/// - Strict RFC 9110 §14.3–14.4 `Content-Range` and `Accept-Ranges` codecs
+///   (`parse_content_range`, `parse_accept_ranges`).
+/// - Canonical zero-allocation slice writers and owned `str` formatters for
+///   `Range`, `Content-Range`, `416` unsatisfiable responses, `Accept-Ranges`,
+///   and `multipart/byteranges` part headers.
+///
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "http_range"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

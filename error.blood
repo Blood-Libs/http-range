@@ -1,0 +1,107 @@
+/// Structured error taxonomy for RFC 9110 §14 HTTP `Range`, `Content-Range`,
+/// and `Accept-Ranges` parsing, validation, coalescing, and formatting.
+namespace http_range
+
+/// Syntax error categories for HTTP `Range` headers (parity with
+/// `http-range-header::RangeInvalid`).
+@derive(Copy, Eq, Show)
+pub enum RangeInvalid {
+    /// A byte-range-spec had `first-pos > last-pos` (e.g. `bytes=15-0`).
+    Reversed
+    /// Disallowed whitespace (e.g. trailing space without trailing comma,
+    /// newline, carriage return, or non-OWS Unicode whitespace).
+    IllegalWhitespace
+    /// Header value did not begin with the case-insensitive `bytes=` prefix.
+    DoesNotStartWithToken
+    /// Header contained no non-empty byte-range-specifiers (e.g. `bytes=` or `bytes=,,`).
+    NoNonempty
+    /// Malformed byte-range-specifier (missing `-`, `+` sign, non-digit, etc.).
+    Unparseable
+}
+
+/// Abuse / tolerance rejection categories for HTTP `Range` headers (parity with
+/// `http-range-header::RangeRejected`).
+@derive(Copy, Eq, Show)
+pub enum RangeRejected {
+    /// More than one overlapping range pair after validation against file size.
+    TooManyOverlapping
+    /// At least `MAX_EMPTY_SEGMENTS` (15) empty or unparseable comma-separated elements.
+    TooManyUnparseable
+    /// A numeric range position exceeded `MAX_DIGIT_LEN` (30) bytes.
+    TooManyDigits
+    /// Number of range specifiers exceeded the configured `max_ranges` limit.
+    TooMany
+}
+
+/// Strict RFC 9110 §14.4 error categories for HTTP `Content-Range` headers.
+@derive(Copy, Eq, Show)
+pub enum ContentRangeError {
+    /// Header did not start with case-insensitive `bytes ` (unit followed by SP).
+    DoesNotStartWithUnit
+    /// Missing `-` or `/` structural delimiter, or empty field component.
+    InvalidRange
+    /// `first-pos > last-pos` in `bytes first-last/...`.
+    Reversed
+    /// `last-pos >= complete-length` (or `complete-length == 0` for a byte range).
+    OutOfBounds
+    /// Prohibited `bytes */*` unsatisfied range with unknown complete length.
+    UnsatisfiedUnknownLength
+    /// Non-digit character, `+` sign, or `u64` overflow in a numeric field.
+    InvalidNumber
+    /// Unexpected trailing bytes after the `Content-Range` production.
+    TrailingData
+}
+
+/// Unified error type returned by `http_range` parsers, validators, and writers.
+@derive(Copy, Eq, Show)
+pub enum RangeError {
+    /// Syntactically malformed `Range` or `Accept-Ranges` header value.
+    Invalid(RangeInvalid)
+    /// Tolerated-limits rejection (anti-DoS / abuse defense).
+    Rejected(RangeRejected)
+    /// Syntactically valid `Range` header whose specifiers are all unsatisfiable
+    /// for the target representation length (RFC 9110 §15.5.17 — HTTP `416`).
+    Unsatisfiable
+    /// Caller-supplied output slice was too small for the decoded ranges or formatted bytes.
+    BufferTooSmall { needed: u64, available: u64 }
+    /// Total requested bytes across ranges exceeded the configured amplification limit
+    /// (CVE-2011-3192 anti-Range-Bomb defense).
+    ExcessiveAmplification { total_bytes: u64, max_bytes: u64 }
+    /// Invalid RFC 9110 §14.4 `Content-Range` header value.
+    InvalidContentRange(ContentRangeError)
+}
+
+/// Return a human-readable diagnostic message for `err`.
+pub fn RangeError.message(err: RangeError) -> str {
+    match err {
+        .Invalid(r) => match r {
+            .Reversed => "range invalid: reversed",
+            .IllegalWhitespace => "range invalid: illegal whitespace",
+            .DoesNotStartWithToken => "range invalid: range does not start with token 'bytes='",
+            .NoNonempty => "range invalid: no nonempty ranges remain",
+            .Unparseable => "range invalid: provided input did not make sense",
+        },
+        .Rejected(r) => match r {
+            .TooManyOverlapping => "range rejected: too many overlapping ranges",
+            .TooManyUnparseable => "range rejected: too many unparseable ranges",
+            .TooManyDigits => "range rejected: too many characters in the range digit-position",
+            .TooMany => "range rejected: too many ranges",
+        },
+        .Unsatisfiable => "range unsatisfiable",
+        .BufferTooSmall { needed, available } => {
+            "buffer too small: needed $needed, available $available"
+        },
+        .ExcessiveAmplification { total_bytes, max_bytes } => {
+            "range amplification exceeded: requested $total_bytes bytes, max $max_bytes"
+        },
+        .InvalidContentRange(cr) => match cr {
+            .DoesNotStartWithUnit => "content-range invalid: does not start with 'bytes '",
+            .InvalidRange => "content-range invalid: malformed range structure",
+            .Reversed => "content-range invalid: start exceeds end",
+            .OutOfBounds => "content-range invalid: end is not less than complete length",
+            .UnsatisfiedUnknownLength => "content-range invalid: 'bytes */*' is forbidden by RFC 9110",
+            .InvalidNumber => "content-range invalid: malformed or overflowing integer",
+            .TrailingData => "content-range invalid: unexpected trailing data",
+        },
+    }
+}
