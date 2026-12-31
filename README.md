@@ -136,6 +136,27 @@ assert http_range.parse_accept_ranges("bytes")? == .Bytes
   common practice (`DoesNotStartWithToken`), while `Accept-Ranges` recognizes valid
   extension tokens as `AcceptRanges.Other`.
 
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `http-range-header` 1.1.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`3874465311046924595`), ABBA interleaving, and `5×` liveness gates. Full harness and all 270 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 268-http-range Benchmark Workload (RFC 9110 §14 HTTP `Range` Header Parsing & Validation)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.212 ms/call | 0.401 ms/call | **Blood 1.89× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1872 KiB | 2204 KiB | -15% |
+| **Native ELF binary** (stripped release) | 150.9 KiB | 307.9 KiB | -51% |
+| **Release build time** (cold) | 2.2s | 2.2s | 1.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.495 ms/call | 0.567 ms/call | **Blood 1.15× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 14.6 KiB / **6.3 KiB** | 29.4 KiB / 12.5 KiB | -49% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 12.7 KiB / **6.0 KiB** | 26.2 KiB / 12.1 KiB | -50% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=58 executed=58 passed=58 failed=0 skipped=0 refused=0` (1.03s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.89× faster natively** (`0.212 ms` vs `0.401 ms`) and **Blood is 1.15× faster in WASM32** (-50% `Oz` gz), with `0 unsafe`, `caps: []`, -51% native ELF, and -15% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
+
 ## Credits & License
 
 - Licensed under the **MIT License** (see [`LICENSE`](LICENSE)).
