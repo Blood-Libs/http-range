@@ -23,3 +23,6 @@
 - `error.blood` (107 LOC, 0 pub fn, 4 pub types)
 - `range.blood` (1391 LOC, 11 pub fn, 9 pub types)
 - `writer.blood` (386 LOC, 13 pub fn, 0 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
