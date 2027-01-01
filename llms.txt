@@ -1,0 +1,25 @@
+# http-range (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep RFC 9110 §14 HTTP Range, Content-Range & Accept-Ranges codec: zero-alloc RangeIter & validator, anti-Range-Bomb coalescer, multipart/byteranges & 100% http-range-header 1.1.0 parity
+
+- Version: v0.1.0
+- Package name: http_range
+- Install: `blood pkg add github:Blood-Libs/http-range@v0.1.0 --name http_range`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/http-range
+- Docs: https://blood-libs.github.io/http-range/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.212 ms vs Rust 0.401 ms (1.89x Rust/Blood)
+- WASM32: Blood 0.495 ms vs Rust 0.567 ms
+- Native ELF: Blood 150.9 KiB vs Rust 307.9 KiB (-51%)
+- Peak RSS: Blood 1872 KiB vs Rust 2204 KiB (-15%)
+
+## Modules (4 source files, 3283 LOC, 26 pub fn)
+- `content_range.blood` (279 LOC, 2 pub fn, 2 pub types)
+- `error.blood` (107 LOC, 0 pub fn, 4 pub types)
+- `range.blood` (1391 LOC, 11 pub fn, 9 pub types)
+- `writer.blood` (386 LOC, 13 pub fn, 0 pub types)
